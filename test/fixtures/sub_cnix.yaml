@@ -1,0 +1,87 @@
+proxies:
+- name: vless0
+  type: vless
+  server: gateway.invalid
+  port: 443
+  uuid: 00112233-4455-6677-8899-aabbccddeeff
+  udp: true
+  network: tcp
+  flow: xtls-rprx-vision
+  tls: true
+  servername: site.invalid
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
+    short-id: '00112233'
+- name: vless1
+  type: vless
+  server: gateway.invalid
+  port: 443
+  uuid: 00112233-4455-6677-8899-aabbccddeeff
+  udp: true
+  network: tcp
+  flow: xtls-rprx-vision
+  tls: true
+  servername: site.invalid
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
+    short-id: '00112233'
+- name: vless2
+  type: vless
+  server: gateway.invalid
+  port: 443
+  uuid: 00112233-4455-6677-8899-aabbccddeeff
+  udp: true
+  network: tcp
+  flow: xtls-rprx-vision
+  tls: true
+  servername: site.invalid
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
+    short-id: '00112233'
+- name: anytls0
+  type: anytls
+  server: gateway.invalid
+  port: 443
+  password: lab-only
+  sni: tls.invalid
+  client-fingerprint: chrome
+  udp: true
+  skip-cert-verify: false
+- name: anytls1
+  type: anytls
+  server: gateway.invalid
+  port: 443
+  password: lab-only
+  sni: tls.invalid
+  client-fingerprint: chrome
+  udp: true
+  skip-cert-verify: false
+- name: anytls2
+  type: anytls
+  server: gateway.invalid
+  port: 443
+  password: lab-only
+  sni: tls.invalid
+  client-fingerprint: chrome
+  udp: true
+  skip-cert-verify: false
+- name: USB, A
+  type: ss
+  server: 192.168.88.2
+  port: 18388
+  cipher: aes-256-gcm
+  password: usb-bench-only
+proxy-groups:
+- name: "\U0001F680 lab"
+  type: select
+  proxies:
+  - vless0
+  - vless1
+  - vless2
+  - anytls0
+  - anytls1
+  - anytls2
+  - USB, A

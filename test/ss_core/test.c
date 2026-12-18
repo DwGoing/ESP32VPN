@@ -1,0 +1,118 @@
+#include <stdio.h>
+#include "unity.h"
+#include "ss_aead.h"
+#include "sta_dns.h"
+#include <string.h>
+#include "vectors.h"
+
+static uint8_t salt[32];
+void setUp(void) { for (int i = 0; i < 32; i++) salt[i] = i; }
+void tearDown(void) {}
+
+static void cipher_whitelist(void)
+{
+    ss_cipher_t cipher;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, ss_cipher_parse("aes-128-cfb", &cipher));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, ss_cipher_parse("2022-blake3-aes-128-gcm", &cipher));
+    const char *names[] = {"aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"};
+    for (int i = 0; i < 3; ++i) {
+        TEST_ASSERT_EQUAL(ESP_OK, ss_cipher_parse(names[i], &cipher));
+        TEST_ASSERT_EQUAL(i, cipher);
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, ss_cipher_parse("chacha20-poly1305", &cipher));
+    TEST_ASSERT_EQUAL(SS_CHACHA20_POLY1305, cipher);
+}
+
+static void header_then_payload(void)
+{
+    for (int i = 0; i < 3; i++) {
+        ss_box_t b;
+        uint8_t frame[37];
+        char hex[75];
+        TEST_ASSERT_EQUAL(0, ss_box_init(&b, i, "fixture", salt));
+        TEST_ASSERT_EQUAL(37, ss_encode(&b, (const uint8_t *)"abc", 3, frame));
+        for (int j = 0; j < 37; j++) sprintf(hex + j*2, "%02x", frame[j]);
+        TEST_ASSERT_EQUAL_STRING(vectors[i], hex);
+        ss_box_free(&b);
+    }
+}
+
+static void authenticate_both_records(void)
+{
+    for (int i = 0; i < 3; i++) {
+        ss_box_t tx, rx;
+        uint8_t frame[37], plain[3];
+        TEST_ASSERT_EQUAL(0, ss_box_init(&tx, i, "fixture", salt));
+        TEST_ASSERT_EQUAL(0, ss_box_init(&rx, i, "fixture", salt));
+        TEST_ASSERT_LESS_THAN(0, ss_encode(&tx, plain, 16384, frame));
+        for (int j = 0; j < 130; j++) {
+            TEST_ASSERT_EQUAL(37, ss_encode(&tx, (const uint8_t *)"abc", 3, frame));
+            TEST_ASSERT_EQUAL(3, ss_length(&rx, frame));
+            TEST_ASSERT_EQUAL(0, ss_decode(&rx, frame + 18, 3, plain));
+            TEST_ASSERT_EQUAL_MEMORY("abc", plain, 3);
+        }
+        ss_encode(&tx, plain, 3, frame);
+        frame[36] ^= 1;
+        TEST_ASSERT_EQUAL(3, ss_length(&rx, frame));
+        TEST_ASSERT_NOT_EQUAL(0, ss_decode(&rx, frame + 18, 3, plain));
+        ss_box_free(&rx);
+        ss_box_free(&tx);
+        TEST_ASSERT_EQUAL(0, ss_box_init(&rx, i, "fixture", salt));
+        TEST_ASSERT_LESS_THAN(0, ss_length(&rx, frame));
+        ss_box_free(&rx);
+    }
+}
+
+static void reject_invalid_stream_before_connect(void)
+{
+    ss_stream_t *s = NULL;
+    ss_cfg_t cfg = {"127.0.0.1", 8388, "fixture", SS_2022_RESERVED};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ss_stream_open(&cfg, &s));
+    TEST_ASSERT_NULL(s);
+    cfg.cipher = SS_AES_256_GCM;
+    cfg.port = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ss_stream_open(&cfg, &s));
+    ss_stream_close(s);
+}
+
+static void sta_resolver(void)
+{
+    uint8_t q[STA_DNS_QUERY], answer[512];
+    TEST_ASSERT_EQUAL(0, sta_dns_query(q, 1, ""));
+    TEST_ASSERT_EQUAL(0, sta_dns_query(q, 1, "a..b"));
+    TEST_ASSERT_EQUAL(0, sta_dns_query(q, 1, "0123456789012345678901234567890123456789012345678901234567890123"));
+    size_t len = sta_dns_query(q, 0x1234, "node.test.");
+    const uint8_t question[] = {0x12,0x34,1,0,0,1,0,0,0,0,0,0,4,'n','o','d','e',4,'t','e','s','t',0,0,1,0,1};
+    TEST_ASSERT_EQUAL(sizeof question, len);
+    TEST_ASSERT_EQUAL_MEMORY(question, q, len);
+    const uint8_t records[] = {
+        0xc0,12,0,5,0,1,0,0,0,1,0,4,1,'a',0xc0,17,
+        0xc0,39,0,1,0,1,0,0,0,1,0,4,192,0,2,1
+    };
+    memcpy(answer, q, len);
+    answer[2] = 0x81;
+    answer[7] = 2;
+    memcpy(answer+len, records, sizeof records);
+    size_t total = len+sizeof records;
+    uint32_t ip = sta_dns_answer(q, len, answer, total);
+    TEST_ASSERT_EQUAL_MEMORY(answer+total-4, &ip, 4);
+    for (size_t i = 0; i < total; i++)
+        TEST_ASSERT_EQUAL(0, sta_dns_answer(q, len, answer, i));
+    const size_t corrupt[] = {0, 2, 13, len+1, len+13+2, len+17, total-5};
+    for (unsigned i = 0; i < sizeof corrupt/sizeof *corrupt; ++i) {
+        answer[corrupt[i]] ^= 2;
+        TEST_ASSERT_EQUAL(0, sta_dns_answer(q, len, answer, total));
+        answer[corrupt[i]] ^= 2;
+    }
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(sta_resolver);
+    RUN_TEST(header_then_payload);
+    RUN_TEST(cipher_whitelist);
+    RUN_TEST(authenticate_both_records);
+    RUN_TEST(reject_invalid_stream_before_connect);
+    return UNITY_END();
+}

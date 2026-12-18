@@ -1,0 +1,386 @@
+#include "unity.h"
+#include "handshake.h"
+#include "rate.h"
+#include "route_decide.h"
+#include "dns_cache.h"
+#include "routing.h"
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <string.h>
+
+static int pair[2];
+static proxy_target_t target;
+void setUp(void) { TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair)); }
+void tearDown(void) { close(pair[0]); close(pair[1]); }
+
+static int request(const void *bytes, size_t n)
+{
+    if (write(pair[0], bytes, n) != (ssize_t)n) return -1;
+    shutdown(pair[0], SHUT_WR);
+    return proxy_handshake(pair[1], &target);
+}
+
+static void connect_keeps_tunnel_bytes(void)
+{
+    const char *msg = "CONNECT Example.org:443 HTTP/1.1\r\nHost: Example.org\r\n\r\nX";
+    TEST_ASSERT_EQUAL(0, request(msg, strlen(msg)));
+    TEST_ASSERT_FALSE(target.socks);
+    TEST_ASSERT_EQUAL_STRING("Example.org", target.host);
+    TEST_ASSERT_EQUAL(443, target.port);
+    TEST_ASSERT_EQUAL(15, target.length);
+    TEST_ASSERT_EQUAL_MEMORY("\003\013Example.org\001\273", target.address, 15);
+    char c;
+    TEST_ASSERT_EQUAL(1, read(pair[1], &c, 1));
+    TEST_ASSERT_EQUAL('X', c);
+}
+
+static void socks_domain(void)
+{
+    const uint8_t msg[] = {5,2,2,0,5,1,0,3,3,'a','.','b',0,80};
+    TEST_ASSERT_EQUAL(0, request(msg, sizeof msg));
+    TEST_ASSERT_TRUE(target.socks);
+    TEST_ASSERT_EQUAL_STRING("a.b", target.host);
+    TEST_ASSERT_EQUAL_MEMORY(msg+7, target.address, 7);
+    uint8_t response[2];
+    TEST_ASSERT_EQUAL(2, recv(pair[0], response, 2, MSG_DONTWAIT));
+    TEST_ASSERT_EQUAL_MEMORY("\005\000", response, 2);
+}
+
+static void socks_ip(void)
+{
+    const uint8_t msg[] = {5,1,0,5,1,0,1,192,168,88,2,0x46,0xa0};
+    TEST_ASSERT_EQUAL(0, request(msg, sizeof msg));
+    TEST_ASSERT_EQUAL_STRING("192.168.88.2", target.host);
+    TEST_ASSERT_EQUAL(18080, target.port);
+}
+
+static void invalid_port(void)
+{
+    const char *msg = "CONNECT a.b:65536 HTTP/1.1\r\n\r\n";
+    TEST_ASSERT_NOT_EQUAL(0, request(msg, strlen(msg)));
+}
+static void reject_udp(void)
+{
+    const uint8_t msg[] = {5,1,0,5,3,0,1,192,168,88,2,0,53};
+    TEST_ASSERT_NOT_EQUAL(0, request(msg, sizeof msg));
+}
+static void reject_nul_in_hostname(void)
+{
+    const uint8_t msg[] = {5,1,0,5,1,0,3,3,'a',0,'b',0,80};
+    TEST_ASSERT_NOT_EQUAL(0, request(msg, sizeof msg));
+}
+
+static void rate_idle_and_si_conversion(void)
+{
+    proxy_rate_t r;
+    proxy_rate_reset(&r);
+    proxy_rate_sample(&r, 1000, 2000, 1000000);
+    TEST_ASSERT_TRUE(r.initialized);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.up_mbps);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+
+    // 125000 B in 1s = 1.0 Mbps; 500000 B in 1s = 4.0 Mbps (cold-start snaps to instant)
+    proxy_rate_sample(&r, 1000 + 125000, 2000 + 500000, 2000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, (float)r.up_mbps);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 4.0f, (float)r.down_mbps);
+
+    // Fractional interval: 500ms with 125000 B up = 2.0 Mbps -> EMA = 0.5*2.0 + 0.5*1.0 = 1.5 Mbps
+    proxy_rate_sample(&r, 1000 + 250000, 2000 + 500000, 2500000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.5f, (float)r.up_mbps);
+    // Down had 0 bytes over 500ms (1 idle tick): halves 4.0 -> 2.0
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 2.0f, (float)r.down_mbps);
+}
+
+static void rate_ema_and_idle_decay(void)
+{
+    proxy_rate_t r;
+    proxy_rate_reset(&r);
+    proxy_rate_sample(&r, 0, 0, 0);
+
+    // Active 10.0 Mbps down
+    proxy_rate_sample(&r, 0, 1250000, 1000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 10.0f, (float)r.down_mbps);
+    // Active 2.0 Mbps down -> EMA = 0.5*2 + 0.5*10 = 6.0 Mbps
+    proxy_rate_sample(&r, 0, 1500000, 2000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 6.0f, (float)r.down_mbps);
+
+    // 1s idle pause -> halves to 3.0 Mbps
+    proxy_rate_sample(&r, 0, 1500000, 3000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 3.0f, (float)r.down_mbps);
+    // 2nd consecutive idle second -> snaps cleanly to 0.0
+    proxy_rate_sample(&r, 0, 1500000, 4000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+
+    // Restart from 0 snaps to instant rate, then a 2s idle jump snaps straight to 0.0
+    proxy_rate_sample(&r, 0, 1500000 + 250000, 5000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 2.0f, (float)r.down_mbps);
+    proxy_rate_sample(&r, 0, 1500000 + 250000, 7000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+}
+
+static void rate_independent_directions_and_guards(void)
+{
+    proxy_rate_t r;
+    proxy_rate_reset(&r);
+    proxy_rate_sample(&r, 100, 100, 1000000);
+
+    // Non-monotonic or zero dt must be ignored
+    proxy_rate_sample(&r, 50000, 50000, 1000000);
+    proxy_rate_sample(&r, 50000, 50000, 900000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.up_mbps);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+
+    // Up active while down stays idle
+    proxy_rate_sample(&r, 100 + 125000, 100, 2000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, (float)r.up_mbps);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+
+    // Counter regression guard does not underflow
+    proxy_rate_sample(&r, 50, 50, 3000000);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.5f, (float)r.up_mbps);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)r.down_mbps);
+
+    // Rounding helper checks
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)proxy_rate_round2(0.0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)proxy_rate_round2(-1.5));
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)proxy_rate_round2(0.0 / 0.0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, (float)proxy_rate_round2(0.004));
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 3.85f, (float)proxy_rate_round2(3.846));
+}
+
+static void gproxy_on_bypasses_rules(void)
+{
+    bool g = true;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("DOMAIN,a.com,DIRECT\nMATCH,DIRECT", &r));
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("", &r));
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+}
+
+static void gproxy_off_and_live_toggle(void)
+{
+    bool g = false;
+    const bool *ptr = &g;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("", &r));
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(ptr, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+    g = true;
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(ptr, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+    g = false;
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(ptr, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(NULL, &r, NULL, NULL, 0, NULL, NULL, "a.com", 443));
+}
+
+typedef struct {
+    int calls;
+    const char *answer_v4;
+    bool ok;
+    char last_host[256];
+} mock_dns_t;
+
+static bool mock_dns_resolve(const char *host, geoip_ip_t *out, void *ctx)
+{
+    mock_dns_t *m = ctx;
+    m->calls++;
+    snprintf(m->last_host, sizeof m->last_host, "%s", host);
+    if (!m->ok || !m->answer_v4) return false;
+    out->len = 4;
+    return inet_pton(AF_INET, m->answer_v4, out->bytes) == 1;
+}
+
+static void geoip_lazy_no_rule_zero_dns(void)
+{
+    const char *txt = "192.168.0.0/16\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = true, .answer_v4 = "192.168.1.5"};
+    bool g = false;
+
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("DOMAIN,a.com,PROXY\nMATCH,DIRECT", &r));
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "a.com", 443));
+    TEST_ASSERT_EQUAL(0, dns.calls);
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 2000, mock_dns_resolve, &dns, "b.com", 443));
+    TEST_ASSERT_EQUAL(0, dns.calls);
+
+    /* With GEOIP rule, gproxy=true still performs zero DNS */
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+    g = true;
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, 3000, mock_dns_resolve, &dns, "c.cn", 443));
+    TEST_ASSERT_EQUAL(0, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_cache_hit_and_normalize(void)
+{
+    const char *txt = "192.168.0.0/16\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = true, .answer_v4 = "192.168.1.5"};
+    bool g = false;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 1000000LL,
+                                                       mock_dns_resolve, &dns, "Example.CN", 443));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+
+    /* Normalized same host hits cache */
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 2000000LL,
+                                                       mock_dns_resolve, &dns, "example.cn.", 443));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_cache_ttl_expiry(void)
+{
+    const char *txt = "192.168.0.0/16\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = true, .answer_v4 = "192.168.1.5"};
+    bool g = false;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+
+    int64_t t0 = 1000000LL;
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, t0,
+                                                       mock_dns_resolve, &dns, "cn.example", 80));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+
+    /* Still valid right before TTL */
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, t0 + DNS_CACHE_TTL_US - 1,
+                                                       mock_dns_resolve, &dns, "cn.example", 80));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+
+    /* Expired at t0 + TTL -> re-resolves */
+    dns.answer_v4 = "8.8.8.8";
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, t0 + DNS_CACHE_TTL_US,
+                                                      mock_dns_resolve, &dns, "cn.example", 80));
+    TEST_ASSERT_EQUAL(2, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_literal_v4_and_v6_zero_dns(void)
+{
+    const char *txt = "192.168.0.0/16\n2001:db8::/32\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = true, .answer_v4 = "8.8.8.8"};
+    bool g = false;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "192.168.1.5", 80));
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "8.8.8.8", 80));
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "2001:db8::1", 443));
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "[2001:db8::1]", 443));
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "2001:db9::1", 443));
+    TEST_ASSERT_EQUAL(0, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_out_falls_through_to_proxy(void)
+{
+    const char *txt = "192.168.0.0/16\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = true, .answer_v4 = "8.8.8.8"};
+    bool g = false;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, 1000, mock_dns_resolve, &dns, "google.com", 443));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_dns_failure_negative_cache(void)
+{
+    const char *txt = "192.168.0.0/16\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    mock_dns_t dns = {.ok = false};
+    bool g = false;
+    rule_list_t r;
+    TEST_ASSERT_EQUAL(ESP_OK, routing_parse("GEOIP,CN,DIRECT\nMATCH,PROXY", &r));
+
+    int64_t t0 = 5000000LL;
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, t0, mock_dns_resolve, &dns, "bad.host", 443));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+
+    /* Within negative TTL: hits negative cache, zero DNS call */
+    TEST_ASSERT_EQUAL(ROUTE_PROXY, proxy_route_decide(&g, &r, &db, &cache, t0 + DNS_CACHE_NEG_TTL_US - 1,
+                                                      mock_dns_resolve, &dns, "bad.host", 443));
+    TEST_ASSERT_EQUAL(1, dns.calls);
+
+    /* After negative TTL: retries DNS and succeeds */
+    dns.ok = true;
+    dns.answer_v4 = "192.168.1.9";
+    TEST_ASSERT_EQUAL(ROUTE_DIRECT, proxy_route_decide(&g, &r, &db, &cache, t0 + DNS_CACHE_NEG_TTL_US,
+                                                       mock_dns_resolve, &dns, "bad.host", 443));
+    TEST_ASSERT_EQUAL(2, dns.calls);
+    geoip_free(&db);
+}
+
+static void geoip_cache_lru_eviction(void)
+{
+    dns_cache_t cache;
+    dns_cache_init(&cache);
+    geoip_ip_t ip = {.len = 4, .bytes = {192, 168, 1, 1}};
+    for (int i = 0; i < DNS_CACHE_CAP + 10; ++i) {
+        char host[32];
+        snprintf(host, sizeof host, "h%d.example", i);
+        dns_cache_put(&cache, host, (int64_t)i * 1000LL, &ip, DNS_CACHE_TTL_US);
+    }
+    geoip_ip_t out = {0};
+    bool ok = false;
+    /* Oldest h0..h9 were evicted; newest h64 is cached */
+    TEST_ASSERT_FALSE(dns_cache_get(&cache, "h0.example", 100000LL, &out, &ok));
+    TEST_ASSERT_TRUE(dns_cache_get(&cache, "h73.example", 100000LL, &out, &ok));
+    TEST_ASSERT_TRUE(ok);
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(connect_keeps_tunnel_bytes);
+    RUN_TEST(socks_domain);
+    RUN_TEST(socks_ip);
+    RUN_TEST(invalid_port);
+    RUN_TEST(reject_udp);
+    RUN_TEST(reject_nul_in_hostname);
+    RUN_TEST(rate_idle_and_si_conversion);
+    RUN_TEST(rate_ema_and_idle_decay);
+    RUN_TEST(rate_independent_directions_and_guards);
+    RUN_TEST(gproxy_on_bypasses_rules);
+    RUN_TEST(gproxy_off_and_live_toggle);
+    RUN_TEST(geoip_lazy_no_rule_zero_dns);
+    RUN_TEST(geoip_cache_hit_and_normalize);
+    RUN_TEST(geoip_cache_ttl_expiry);
+    RUN_TEST(geoip_literal_v4_and_v6_zero_dns);
+    RUN_TEST(geoip_out_falls_through_to_proxy);
+    RUN_TEST(geoip_dns_failure_negative_cache);
+    RUN_TEST(geoip_cache_lru_eviction);
+    return UNITY_END();
+}
