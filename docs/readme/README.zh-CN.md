@@ -116,6 +116,10 @@ export all_proxy=socks5h://192.168.88.1:1080 # SOCKS5
 
 ## LCD 状态页
 
+<p align="center">
+  <img src="../../docs/assets/readme-lcd.png" alt="LCD 状态页渲染图:READY 头、吞吐卡、带国旗节点行、出口、PROXY 指示、USB 网关地址、Wi-Fi 状态与热点密码" width="280" />
+</p>
+
 固定单页(`PAGE_STATUS`,172×320):ONLINE/READY/OFFLINE 头、运行时长、1 Hz 上下行
 Mbps、带国旗与剥 emoji 的节点名、延迟、出口、`PROXY ON/OFF`、USB 网关地址、
 Wi-Fi 状态、热点 SSID 与 8 位轮换密码(`KEY <8位数字>`)及最近错误。

@@ -125,6 +125,10 @@ inline SVG sprite icons, no CDN, no fonts, no bundler.
 
 ## LCD status page
 
+<p align="center">
+  <img src="docs/assets/readme-lcd.png" alt="LCD status page render: READY header, throughput card, node row with flag, egress, proxy indicator, USB gateway address, Wi-Fi state and hotspot key" width="280" />
+</p>
+
 Single fixed page (`PAGE_STATUS`, 172×320): ONLINE/READY/OFFLINE header, uptime,
 1 Hz up/down Mbps, node name with country flag and stripped emoji, latency, egress,
 `PROXY ON/OFF`, the USB gateway address, Wi-Fi state and the hotspot SSID with its
