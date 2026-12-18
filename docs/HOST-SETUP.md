@@ -1,0 +1,129 @@
+# USB 主机网络共享与代理开关
+
+用一根支持数据的 USB 线接入主机并供电。主机休眠或关闭共享时，依赖主机的公网请求可能失败。板子不会自动切换出口。主机上网接口和板子 STA 所在网络均应避开 `192.168.88.0/24` 与配置热点网段 `192.168.4.0/24`。
+
+| 接口 | IPv4 | 用途 |
+| --- | --- | --- |
+| 板子 NCM | 固定 `192.168.88.1/24`，网关 `192.168.88.2` | 网页、代理、订阅、节点测试、DIRECT 和默认隧道出口 |
+| 主机 USB | 固定 `192.168.88.2/24`，网关和 DNS 留空 | 转发板子流量到主机现有互联网出口，做 NAT |
+| 板子 STA | 局域网 DHCP 分配 | 同网段设备访问网页和代理，可选隧道出口 |
+| 板子 AP | `192.168.4.1` | STA 不可用时的设置门户 |
+
+USB 两端均不用 DHCP。板子经 NCM 使用 `1.1.1.1` 和 `8.8.8.8` 解析域名，使用 `pool.ntp.org` 校时。主机应允许转发 DNS、NTP 和业务 TCP 流量。仅开启主机的应用代理不能为板子提供 NAT。网页和代理无登录认证，局域网内其他人也能改配置和使用节点，请只加入可信网络，勿将 80 或 1080 映射到公网。
+
+## 代理出口
+
+在网页「网络」选择「主机网络」或「自身 Wi-Fi」。也可像选节点一样向板子 POST JSON。下例先切到 Wi-Fi 并读取当前选择与 NVS 核对值，最后恢复主机出口。
+
+```sh
+gateway=http://192.168.88.1
+curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"wifi"}' "$gateway/api/egress" -o /dev/null
+curl --noproxy '*' -fsS "$gateway/api/nodes?audit=1" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["egress"],s["nvs"]["egress"],s["sta"])'
+curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"host"}' "$gateway/api/egress" -o /dev/null
+```
+
+首次升级默认 `host`。只有 `host` 和 `wifi` 两个值。无效名称返回 422，保留原选择。每条新建的 PROXY 连接同时读取节点和出口，已连接的隧道保持原路径。STA 断开时仍可保存 `wifi`，此时隧道连接失败，重新连上 STA 或手动选择 `host` 后再试。两种模式下 USB、局域网服务和 AP 配网方式相同。
+
+Wi-Fi 模式下，节点主机名由 STA 的 DHCP DNS 解析（IPv4 A 记录，UDP），节点套接字绑定 STA。订阅更新、独立节点测试、DIRECT 和 SNTP 仍用主机网络。冷启动时需要正确时间的协议仍依赖校时。通过 CDC 的 `PROXY ... via=... src=...` 核对板端源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
+
+## macOS
+
+先用 `networksetup -listnetworkserviceorder` 查找 `en17` 对应的服务名。下面使用台架的 `Espressif Device`。接口编号和服务名都可能随机器变化。
+
+```sh
+service='Espressif Device'
+sudo networksetup -setmanual "$service" 192.168.88.2 255.255.255.0 ''
+networksetup -getinfo "$service"
+ifconfig en17
+ping -c 3 192.168.88.1
+route -n get default
+```
+
+应看到 Manual Configuration、Router 为空，默认路由仍指向原有的互联网接口。以下命令使用 macOS 默认的 `com.apple/*` NAT 挂载点。若检查失败，先向管理自定义 PF 规则的人确认挂载点。保留现有主规则、其他 anchor 和连接状态。
+
+```sh
+share_usb() {
+    wan=$(route -n get default | awk '/interface:/{print $2}')
+    [ -n "$wan" ] && [ "$wan" != en17 ] || return 1
+    sudo pfctl -sn | grep -F 'nat-anchor "com.apple/*"' || return 1
+    sysctl net.inet.ip.forwarding
+    printf 'nat on %s inet from 192.168.88.1/32 to any -> (%s)\n' "$wan" "$wan" |
+        sudo pfctl -a com.apple/esp32-vpn -f - || return 1
+    sudo pfctl -E || return 1
+    sudo sysctl -w net.inet.ip.forwarding=1 || return 1
+    sudo pfctl -a com.apple/esp32-vpn -sn
+    sudo pfctl -si | head -1
+}
+share_usb
+```
+
+记录之前的 forwarding 值以及 `pfctl -E` 输出的 Token。转发是全局开关，NAT 只匹配板子。每次 `-E` 都会增加一次引用。参考 [pfctl 手册](https://man.freebsd.org/cgi/man.cgi?manpath=macOS+26.7&query=pfctl&sektion=8)。重启后复查并按需重新启用共享。出口变化时只需用新的 `wan` 重载该 anchor。
+
+如要撤销共享，在原来 forwarding 为 0 且没有其他服务需要转发时将其恢复为 0。将下面的 `TOKEN` 换成本次得到的数字。最后一行仅在退回原 DHCP 配置时执行。
+
+```sh
+sudo pfctl -a com.apple/esp32-vpn -F nat
+sudo pfctl -X TOKEN
+sudo sysctl -w net.inet.ip.forwarding=0
+sudo networksetup -setdhcp 'Espressif Device'
+```
+
+## Linux
+
+先用 `ip -br link` 确认 USB 接口名，按实际情况替换 `usb0`。在网络管理器中关闭该接口的 DHCP，给该接口保留唯一的手动 IPv4 地址。以下命令供临时台架使用，已有防火墙时请将相同范围的放行规则纳入现有策略。
+
+```sh
+usb=usb0
+wan=$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<NF;i++) if ($i=="dev") print $(i+1); exit}')
+ip -4 route get 1.1.1.1
+sudo ip link set "$usb" up
+sudo ip addr replace 192.168.88.2/24 dev "$usb"
+sysctl net.ipv4.ip_forward
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -s 192.168.88.1/32 -o "$wan" -j MASQUERADE
+sudo iptables -I FORWARD -i "$usb" -o "$wan" -s 192.168.88.1/32 -j ACCEPT
+sudo iptables -I FORWARD -i "$wan" -o "$usb" -d 192.168.88.1/32 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ping -c 3 192.168.88.1
+```
+
+撤销时对三条相同规则分别将 `-A` 或 `-I` 换为 `-D`，删除临时地址并按原值恢复转发。重复执行添加命令会产生重复规则。
+
+## Windows
+
+在网络连接中找到 USB NCM 适配器，打开 IPv4 属性，手动填写 `192.168.88.2` 和 `255.255.255.0`，网关和 DNS 留空。可在互联网适配器的“共享”页选择 USB 适配器。[ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会管理私网地址与 NAT，可能重设 USB 网段。用 `ipconfig /all` 核对地址，再从板子刷新公网订阅。若 ICS 强制使用其他网段，需要改用能指定此私网的 NAT 方案。仅设置静态地址可访问本地网页，公网仍需转发。
+
+## 使用与验证
+
+打开 [USB 网页](http://192.168.88.1/)，在网络页导入订阅，选择节点。其他设备可在同一局域网打开屏幕显示的 STA IPv4 地址，代理端口也为 `1080`。STA 连接失败时，从 CDC 控制台查看 `esp32-vpn-` 热点的临时密码，连接后打开 [配置门户](http://192.168.4.1/)。无需先配 Wi-Fi 即可用 USB。
+
+本地测试可从仓库根目录运行 `python3 -m http.server 8010 --bind 192.168.88.2 --directory tests/fixtures`，已有服务时勿重复启动。示例为 `http://192.168.88.2:8010/sub_clash.yaml`。若服务目录为 `test/fixtures`，改用 `http://192.168.88.2:8010/sub_cnix.yaml`。测试文件只用于验证导入。临时导入可向 `/save` 提交 `{"sub_url":"http://192.168.88.2:8010/sub_cnix.yaml","keep_url":true}`，保留原刷新地址，节点表仍会被替换。含真实凭据的文件只应在隔离链路提供。
+
+### 终端
+
+在独立的 zsh 或 bash 会话使用。以下函数会清除同名代理变量。需要原有环境时请另开终端。板端支持 HTTP CONNECT 和 SOCKS5。普通 HTTP 客户端如发送绝对路径 GET，请用 `curl --socks5-hostname 192.168.88.1:1080` 或显式启用 CONNECT 隧道。
+
+```sh
+novpn() {
+    unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+}
+vpn() {
+    novpn
+    export http_proxy=http://192.168.88.1:1080
+    export https_proxy=http://192.168.88.1:1080
+    export all_proxy=socks5h://192.168.88.1:1080
+    export no_proxy=localhost,127.0.0.1,192.168.88.1,192.168.88.2
+}
+novpn
+curl https://api.ipify.org
+vpn
+curl https://api.ipify.org
+curl -sS -o /dev/null -w '%{http_code}\n' https://www.gstatic.com/generate_204
+curl --noproxy '' -x socks5h://192.168.88.1:1080 https://api.ipify.org
+novpn
+```
+
+空规则下选择两个出口不同的节点，分别新建连接查询 ipify，确认 IP 随节点变化且 gstatic 返回 204。关闭代理后主机恢复原路径，板子仍可刷新订阅。应用是否遵循环境变量由应用决定。
+
+### macOS 系统代理
+
+进入“系统设置 → 网络 → 当前上网服务 → 详细信息 → 代理”。先记录原设置。启用“安全网页代理 (HTTPS)”或“SOCKS 代理”，服务器填 `192.168.88.1`，端口填 `1080`，无需密码。在忽略列表中加入 `localhost, 127.0.0.1, 192.168.88.1, 192.168.88.2` 和板子 STA IP，保存。用遵循系统代理的浏览器访问 [ipify](https://api.ipify.org) 验证。停用时关闭相应选项并恢复原设置。参见 [Apple 代理设置](https://support.apple.com/guide/mac-help/mchlp2591/mac)。终端与系统代理相互独立，板端网页和代理监听持续运行。

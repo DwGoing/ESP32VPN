@@ -1,0 +1,3 @@
+proxies:
+  - {name: incompatible, type: vless, server: example.invalid, port: 443}
+  - {name: h2, type: hysteria2, server: example.invalid, port: 443}
