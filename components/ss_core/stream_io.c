@@ -1,0 +1,234 @@
+#include "stream_io.h"
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#ifdef ESP_PLATFORM
+#include "usb_gadget.h"
+#include "sta_dns.h"
+#include "esp_random.h"
+#include <arpa/inet.h>
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "lwip/dns.h"
+#include "lwip/tcpip.h"
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+static _Thread_local int64_t deadline;
+static _Thread_local bool via_wifi;
+void stream_use_wifi(bool enable) { via_wifi = enable; }
+void stream_deadline(int64_t us) { deadline = us; }
+
+// DNS may complete after the budget expires. The TCP/IP callback owns a reference
+// until it finishes and never touches the caller's stack or the next request.
+typedef struct {
+    atomic_int refs;
+    SemaphoreHandle_t done;
+    char host[256];
+    uint32_t ip;
+} lookup_t;
+
+static void release_lookup(lookup_t *job)
+{
+    if (atomic_fetch_sub(&job->refs, 1) == 1) {
+        vSemaphoreDelete(job->done);
+        free(job);
+    }
+}
+
+static void resolved(const char *name, const ip_addr_t *ip, void *arg)
+{
+    lookup_t *job = arg;
+    if (ip && IP_IS_V4(ip)) job->ip = ip4_addr_get_u32(ip_2_ip4(ip));
+    xSemaphoreGive(job->done);
+    release_lookup(job);
+}
+
+static void resolve(void *arg)
+{
+    lookup_t *job = arg;
+    ip_addr_t ip;
+    err_t result = dns_gethostbyname_addrtype(job->host, &ip, resolved, job, LWIP_DNS_ADDRTYPE_IPV4);
+    if (result != ERR_INPROGRESS) resolved(NULL, result == ERR_OK ? &ip : NULL, job);
+}
+
+static uint32_t lookup_until(const char *host, int64_t until_us)
+{
+    lookup_t *job = calloc(1, sizeof *job);
+    if (!job) return 0;
+    job->done = xSemaphoreCreateBinary();
+    if (!job->done) { free(job); return 0; }
+    strlcpy(job->host, host, sizeof job->host);
+    atomic_init(&job->refs, 2);
+    uint32_t ip = 0;
+    if (tcpip_try_callback(resolve, job) == ERR_OK) {
+        int64_t left = until_us - esp_timer_get_time();
+        if (left > 0 && xSemaphoreTake(job->done, pdMS_TO_TICKS(left/1000)) == pdTRUE)
+            ip = job->ip;
+        else errno = ETIMEDOUT;
+    } else release_lookup(job);
+    release_lookup(job);
+    return ip;
+}
+
+static uint32_t lookup(const char *host)
+{
+    return lookup_until(host, deadline);
+}
+
+bool stream_resolve_v4(const char *host, uint8_t out_ip[4], int timeout_ms)
+{
+    if (!host || !*host || !out_ip || timeout_ms <= 0) return false;
+    struct in_addr numeric;
+    if (inet_pton(AF_INET, host, &numeric) == 1) {
+        memcpy(out_ip, &numeric.s_addr, 4);
+        return true;
+    }
+    uint32_t ip = lookup_until(host, esp_timer_get_time() + (int64_t)timeout_ms * 1000);
+    if (!ip) return false;
+    memcpy(out_ip, &ip, 4);
+    return true;
+}
+
+static int wait_ready(int fd, int writing)
+{
+    if (!deadline) return 0;
+    int64_t left = deadline - esp_timer_get_time();
+    if (left <= 0) { errno = ETIMEDOUT; return -1; }
+    struct timeval tv = {.tv_sec = left/1000000, .tv_usec = left%1000000};
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    int rc = select(fd+1, writing ? NULL : &set, writing ? &set : NULL, NULL, &tv);
+    if (!rc) errno = ETIMEDOUT;
+    return rc > 0 ? 0 : -1;
+}
+
+static int uplink_socket(esp_netif_t *sta, int type)
+{
+    struct ifreq iface = {0};
+    bool ready = sta ? esp_netif_is_netif_up(sta) &&
+                       esp_netif_get_netif_impl_name(sta, iface.ifr_name) == ESP_OK
+                     : usb_gadget_uplink(&iface);
+    if (!ready) { errno = ENETDOWN; return -1; }
+    int fd = socket(AF_INET, type, 0);
+    if (fd >= 0 && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &iface, sizeof iface)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint32_t sta_lookup(esp_netif_t *sta, const char *host)
+{
+    struct in_addr numeric;
+    if (inet_pton(AF_INET, host, &numeric) == 1) return numeric.s_addr;
+    uint8_t query[STA_DNS_QUERY], reply[512];
+    for (int i = ESP_NETIF_DNS_MAIN; i <= ESP_NETIF_DNS_BACKUP; i++) {
+        esp_netif_dns_info_t dns = {0};
+        if (esp_netif_get_dns_info(sta, i, &dns) != ESP_OK ||
+            dns.ip.type != ESP_IPADDR_TYPE_V4 || !dns.ip.u_addr.ip4.addr) continue;
+        struct sockaddr_in server = {.sin_family = AF_INET, .sin_port = htons(53),
+                                     .sin_addr.s_addr = dns.ip.u_addr.ip4.addr};
+        size_t len = sta_dns_query(query, esp_random(), host);
+        if (!len) return 0;
+        int fd = uplink_socket(sta, SOCK_DGRAM);
+        if (fd < 0) return 0;
+        struct timeval timeout = {.tv_sec = 2};
+        ssize_t n = -1;
+        if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
+            !connect(fd, (struct sockaddr *)&server, sizeof server) &&
+            send(fd, query, len, 0) == (ssize_t)len)
+            n = recv(fd, reply, sizeof reply, 0);
+        close(fd);
+        uint32_t ip = n > 0 ? sta_dns_answer(query, len, reply, n) : 0;
+        if (ip) return ip;
+    }
+    return 0;
+}
+
+static int timed_dial(const char *host, uint16_t port)
+{
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+    a.sin_addr.s_addr = lookup(host);
+    if (!a.sin_addr.s_addr) return -1;
+    int fd = uplink_socket(NULL, SOCK_STREAM);
+    if (fd < 0) return -1;
+    int err = 0;
+    socklen_t size = sizeof err;
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+        (connect(fd, (struct sockaddr *)&a, sizeof a) &&
+         (errno != EINPROGRESS || wait_ready(fd, 1) ||
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &size) || err))) {
+        close(fd);
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return fd;
+}
+#else
+void stream_deadline(int64_t us) { (void)us; }
+static int wait_ready(int fd, int writing) { (void)fd; (void)writing; return 0; }
+#endif
+
+ssize_t stream_recv(int fd, void *data, size_t size)
+{
+    return wait_ready(fd, 0) ? -1 : recv(fd, data, size, 0);
+}
+ssize_t stream_send(int fd, const void *data, size_t size)
+{
+    return wait_ready(fd, 1) ? -1 : send(fd, data, size, 0);
+}
+
+static int connect_stream(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (fd < 0) return -1;
+    struct timeval t = {.tv_sec = 12};
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (!connect(fd, addr, len)) return fd;
+    close(fd);
+    return -1;
+}
+
+int stream_dial(const char *host, uint16_t port)
+{
+#ifdef ESP_PLATFORM
+    if (deadline) return timed_dial(host, port);
+    if (via_wifi) {
+        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (!sta) { errno = ENETDOWN; return -1; }
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+                                   .sin_addr.s_addr = sta_lookup(sta, host)};
+        if (!addr.sin_addr.s_addr) return -1;
+        return connect_stream(uplink_socket(sta, SOCK_STREAM), (struct sockaddr *)&addr, sizeof addr);
+    }
+#endif
+    char service[6];
+    snprintf(service, sizeof service, "%u", port);
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list;
+    if (getaddrinfo(host, service, &hints, &list)) return -1;
+    int fd = -1;
+    for (struct addrinfo *a = list; a; a = a->ai_next) {
+#ifdef ESP_PLATFORM
+        fd = uplink_socket(NULL, SOCK_STREAM);
+#else
+        fd = socket(a->ai_family, SOCK_STREAM, 0);
+#endif
+        if (fd < 0) break;
+        fd = connect_stream(fd, a->ai_addr, a->ai_addrlen);
+        if (fd >= 0) break;
+    }
+    freeaddrinfo(list);
+    return fd;
+}

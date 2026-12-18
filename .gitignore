@@ -1,0 +1,12 @@
+/build/
+/sdkconfig
+/sdkconfig.old
+/managed_components/
+/.superpowers/
+.DS_Store
+# Private subscription used only on the USB bench
+/test/fixtures/sub_cnix_full.yaml
+.gstack/
+
+# public repo: real subscription fixture (servers/uuids) stays local
+/test/fixtures/sub_substore.yaml

@@ -1,0 +1,6 @@
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x10000
+phy_init, data, phy,      0x19000,  0x1000
+app_fat,  app,  factory,  0x20000,  0xB00000
+nodecache,data, nvs,      0xB20000, 0x100000
+storage,  data, littlefs, 0xC20000, 0x3E0000

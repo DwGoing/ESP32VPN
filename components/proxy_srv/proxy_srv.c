@@ -1,0 +1,333 @@
+#include "proxy_srv.h"
+#include "rate.h"
+#include "dns_cache.h"
+#include "route_decide.h"
+#include "tunnel.h"
+#include "stream_io.h"
+#include "handshake.h"
+#include "usb_gadget.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/idf_additions.h"
+#include <errno.h>
+#include <arpa/inet.h>
+#include <string.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <unistd.h>
+
+enum { WORKERS = 4, BUFFER = 16384 };
+static proxy_cfg_t config;
+static QueueHandle_t clients;
+static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
+static proxy_state_t last_result;
+static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint64_t total_up, total_down;
+static proxy_rate_t rate_meter;
+static double sampled_up_mbps, sampled_down_mbps;
+static esp_timer_handle_t rate_timer;
+static dns_cache_t *dns_cache;
+static SemaphoreHandle_t dns_lock;
+
+static void record_bytes(size_t up, size_t down)
+{
+    portENTER_CRITICAL(&stats_lock);
+    total_up += up;
+    total_down += down;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+static void sample_rates(void *arg)
+{
+    (void)arg;
+    portENTER_CRITICAL(&stats_lock);
+    uint64_t up = total_up;
+    uint64_t down = total_down;
+    portEXIT_CRITICAL(&stats_lock);
+
+    proxy_rate_sample(&rate_meter, up, down, esp_timer_get_time());
+
+    portENTER_CRITICAL(&stats_lock);
+    sampled_up_mbps = rate_meter.up_mbps;
+    sampled_down_mbps = rate_meter.down_mbps;
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+proxy_rates_t proxy_rates(void)
+{
+    portENTER_CRITICAL(&stats_lock);
+    proxy_rates_t r = {.up_mbps = sampled_up_mbps, .down_mbps = sampled_down_mbps};
+    portEXIT_CRITICAL(&stats_lock);
+    return r;
+}
+
+static void record_result(const node_t *node, bool via_wifi, proxy_health_t health)
+{
+    proxy_state_t result = {.health = health, .via_wifi = via_wifi};
+    strlcpy(result.node_name, node->name, sizeof result.node_name);
+    portENTER_CRITICAL(&state_lock);
+    last_result = result;
+    portEXIT_CRITICAL(&state_lock);
+}
+
+proxy_state_t proxy_state(void)
+{
+    proxy_state_t result = {.gproxy = config.gproxy ? *config.gproxy : false};
+    node_t node;
+    bool via_wifi;
+    if (!config.current_node || !config.current_node(&node, &via_wifi)) return result;
+    portENTER_CRITICAL(&state_lock);
+    result = last_result;
+    portEXIT_CRITICAL(&state_lock);
+    result.gproxy = config.gproxy ? *config.gproxy : false;
+    if (via_wifi != result.via_wifi || strcmp(result.node_name, node.name)) {
+        result.via_wifi = via_wifi;
+        strlcpy(result.node_name, node.name, sizeof result.node_name);
+        result.health = PROXY_READY;
+    }
+    return result;
+}
+
+static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
+{
+    int nfds = (client > upstream ? client : upstream) + 1;
+    bool input = true;
+    size_t down = 0;
+    while (via_wifi || usb_gadget_link()) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        if (input) FD_SET(client, &readable);
+        FD_SET(upstream, &readable);
+        bool pending = s && tunnel_pending(s);
+        struct timeval tv = {.tv_sec = pending ? 0 : 60};
+        int n = select(nfds, &readable, NULL, NULL, &tv);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 || (n == 0 && !pending)) return;
+        if (input && FD_ISSET(client, &readable)) {
+            ssize_t k = recv(client, buf, BUFFER, 0);
+            if (k < 0) return;
+            if (k == 0) {
+                input = false;
+                shutdown(upstream, SHUT_WR);
+            } else {
+                if (s ? tunnel_write(s, buf, k) != k : proxy_send(upstream, buf, k)) return;
+                if (s) record_bytes((size_t)k, 0);
+            }
+        }
+        if (pending || FD_ISSET(upstream, &readable)) {
+            ssize_t k = s ? tunnel_read(s, buf, BUFFER) : recv(upstream, buf, BUFFER, 0);
+            if (s && k == TUNNEL_CONTROL) continue;
+            if (node) {
+                record_result(node, via_wifi, k > 0 ? PROXY_OK : PROXY_FAILED);
+                node = NULL;
+            }
+            if (k <= 0 || proxy_send(client, buf, k)) {
+                if (k != 0) ESP_LOGD("proxy", "relay end bytes=%u read=%d errno=%d",
+                                     (unsigned)down, (int)k, errno);
+                return;
+            }
+            down += k;
+            if (s) record_bytes(0, (size_t)k);
+        }
+    }
+}
+
+static bool resolve_target_ip(const char *host, geoip_ip_t *out)
+{
+    if (!host || !out) return false;
+    if (dns_parse_literal_ip(host, out)) return true;
+
+    bool cached_ok = false;
+    if (dns_cache && dns_lock) {
+        int64_t now = esp_timer_get_time();
+        xSemaphoreTake(dns_lock, portMAX_DELAY);
+        bool hit = dns_cache_get(dns_cache, host, now, out, &cached_ok);
+        xSemaphoreGive(dns_lock);
+        if (hit) return cached_ok;
+    }
+
+    uint8_t ip4[4];
+    bool ok = stream_resolve_v4(host, ip4, 2000);
+    if (ok) {
+        out->len = 4;
+        memcpy(out->bytes, ip4, 4);
+        memset(out->bytes + 4, 0, 12);
+    }
+    if (dns_cache && dns_lock) {
+        int64_t now = esp_timer_get_time();
+        xSemaphoreTake(dns_lock, portMAX_DELAY);
+        dns_cache_put(dns_cache, host, now, ok ? out : NULL,
+                      ok ? DNS_CACHE_TTL_US : DNS_CACHE_NEG_TTL_US);
+        xSemaphoreGive(dns_lock);
+    }
+    return ok;
+}
+
+static void serve(int fd, uint8_t *buf)
+{
+    struct timeval timeout = {.tv_sec = 10};
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+
+    proxy_target_t target;
+    if (proxy_handshake(fd, &target)) return;
+    bool need_geoip = false;
+    routing_action_t action = ROUTE_DIRECT;
+    if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
+    if (config.gproxy && *config.gproxy) {
+        action = ROUTE_PROXY;
+    } else if (!routing_has_geoip(config.rules)) {
+        action = routing_eval(config.rules, target.host, target.port, NULL, NULL);
+    } else {
+        need_geoip = true;
+    }
+    if (config.rules_lock) xSemaphoreGive(config.rules_lock);
+    if (need_geoip) {
+        geoip_ip_t ip = {0};
+        bool have_ip = resolve_target_ip(target.host, &ip);
+        if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
+        if (config.gproxy && *config.gproxy) {
+            action = ROUTE_PROXY;
+        } else {
+            action = routing_eval(config.rules, target.host, target.port,
+                                  config.geoip, have_ip ? &ip : NULL);
+        }
+        if (config.rules_lock) xSemaphoreGive(config.rules_lock);
+    }
+    if (action == ROUTE_DIRECT) {
+        int upstream = stream_dial(target.host, target.port);
+        if (!proxy_reply(fd, target.socks, upstream >= 0) && upstream >= 0) {
+            ESP_LOGI("proxy", "%s DIRECT port=%u via=USB_NCM", target.socks ? "SOCKS5" : "CONNECT", target.port);
+            bridge(fd, upstream, NULL, buf, NULL, false);
+        }
+        if (upstream >= 0) close(upstream);
+        return;
+    }
+    node_t node;
+    bool via_wifi;
+    if (!config.current_node(&node, &via_wifi)) {
+        proxy_reply(fd, target.socks, false);
+        return;
+    }
+    // Scope the override to this worker's synchronous dial, including SS.
+    stream_use_wifi(via_wifi);
+    tunnel_t *s = tunnel_open(&node, target.address, target.length);
+    stream_use_wifi(false);
+    bool ok = s != NULL;
+    if (!ok) record_result(&node, via_wifi, PROXY_FAILED);
+    if (!proxy_reply(fd, target.socks, ok) && ok) {
+        struct sockaddr_in src = {0};
+        socklen_t len = sizeof src;
+        char ip[INET_ADDRSTRLEN] = "?";
+        if (!getsockname(tunnel_fd(s), (struct sockaddr *)&src, &len))
+            inet_ntop(AF_INET, &src.sin_addr, ip, sizeof ip);
+        ESP_LOGI("proxy", "%s PROXY port=%u via=%s src=%s", target.socks ? "SOCKS5" : "CONNECT",
+                 target.port, via_wifi ? "WIFI_STA" : "USB_NCM", ip);
+        bridge(fd, tunnel_fd(s), s, buf, &node, via_wifi);
+    }
+    tunnel_close(s);
+}
+
+static void worker(void *arg)
+{
+    int fd;
+    for (;;) {
+        if (xQueueReceive(clients, &fd, portMAX_DELAY) == pdTRUE) {
+            serve(fd, arg);
+            close(fd);
+        }
+    }
+}
+
+static void listener(void *arg)
+{
+    int server = (int)(intptr_t)arg;
+    for (;;) {
+        int fd = accept(server, NULL, NULL);
+        if (fd < 0) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (!config.accept_client(fd) || xQueueSend(clients, &fd, 0) != pdTRUE) close(fd);
+    }
+}
+
+esp_err_t proxy_srv_start(const proxy_cfg_t *cfg)
+{
+    if (!cfg || !cfg->accept_client || !cfg->listen_port || !cfg->current_node) return ESP_ERR_INVALID_ARG;
+    if (clients) return ESP_ERR_INVALID_STATE;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_port = htons(cfg->listen_port), .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) return ESP_FAIL;
+    TaskHandle_t tasks[WORKERS] = {0};
+    void *buffers[WORKERS] = {0};
+    if (bind(server, (struct sockaddr *)&addr, sizeof addr) || listen(server, WORKERS)) {
+        close(server);
+        return ESP_FAIL;
+    }
+    config = *cfg;
+    dns_lock = xSemaphoreCreateMutex();
+    dns_cache = heap_caps_calloc(1, sizeof *dns_cache, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!dns_lock || !dns_cache) goto fail;
+    dns_cache_init(dns_cache);
+    clients = xQueueCreate(WORKERS, sizeof(int));
+    if (!clients) goto fail;
+    int count = 0;
+    for (; count < WORKERS; count++) {
+        void *buf = heap_caps_malloc(BUFFER, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) break;
+        if (xTaskCreatePinnedToCoreWithCaps(worker, "relay", 32768, buf, 4, &tasks[count], 1,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            free(buf);
+            break;
+        }
+        buffers[count] = buf;
+    }
+    if (!count) goto fail;
+    portENTER_CRITICAL(&stats_lock);
+    total_up = 0;
+    total_down = 0;
+    sampled_up_mbps = 0.0;
+    sampled_down_mbps = 0.0;
+    portEXIT_CRITICAL(&stats_lock);
+    proxy_rate_reset(&rate_meter);
+    proxy_rate_sample(&rate_meter, 0, 0, esp_timer_get_time());
+    const esp_timer_create_args_t timer_args = {
+        .callback = sample_rates,
+        .name = "proxy_rate",
+    };
+    if (esp_timer_create(&timer_args, &rate_timer) != ESP_OK ||
+        esp_timer_start_periodic(rate_timer, 1000000) != ESP_OK)
+        goto fail;
+    if (xTaskCreatePinnedToCore(listener, "proxy", 4096, (void *)(intptr_t)server,
+                                4, NULL, 1) != pdPASS) goto fail;
+    ESP_LOGI("proxy", "listening USB + STA LAN :%u workers=%d", cfg->listen_port, count);
+    return ESP_OK;
+fail:
+    if (rate_timer) {
+        esp_timer_stop(rate_timer);
+        esp_timer_delete(rate_timer);
+        rate_timer = NULL;
+    }
+    for (int i = 0; i < WORKERS && buffers[i]; ++i) {
+        vTaskDeleteWithCaps(tasks[i]);
+        free(buffers[i]);
+    }
+    if (clients) vQueueDelete(clients);
+    clients = NULL;
+    free(dns_cache);
+    dns_cache = NULL;
+    if (dns_lock) vSemaphoreDelete(dns_lock);
+    dns_lock = NULL;
+    close(server);
+    return ESP_ERR_NO_MEM;
+}
