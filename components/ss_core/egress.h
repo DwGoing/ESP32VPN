@@ -49,3 +49,17 @@ static inline egress_state_t egress_probed(egress_state_t s, uint32_t generation
     s.probe_at = now + (success ? 2000000 : 60000000);
     return s;
 }
+
+// Additive helpers for literal-IP host uplink probe (primary + backup within total budget).
+static inline int egress_probe_primary_ms(int total_ms)
+{
+    return total_ms > 1 ? total_ms / 2 : (total_ms > 0 ? total_ms : 0);
+}
+
+static inline int egress_probe_remaining_ms(int64_t start_us, int64_t now_us, int total_ms)
+{
+    if (total_ms <= 0) return 0;
+    int64_t elapsed_ms = now_us > start_us ? (now_us - start_us) / 1000 : 0;
+    int64_t left = (int64_t)total_ms - elapsed_ms;
+    return left > 0 ? (int)left : 0;
+}

@@ -3,6 +3,7 @@
 #include "portal.h"
 #include "ingress.h"
 #include "persist.h"
+#include "boot_egress.h"
 #include "filter.h"
 #include "geoip_ctl.h"
 #include "probe.h"
@@ -48,6 +49,13 @@ static async_ops_t async_ops;
 static node_list_t *nodes;
 static int selected = -1;
 static bool wifi_egress;
+static atomic_uint egress_manual_gen;
+static struct {
+    boot_egress_action_t state;
+    uint8_t attempts;
+    bool host_ok;
+    int ms;
+} boot_probe;
 static bool gproxy;
 static bool ap_manual;
 static bool ap_manual_set;
@@ -1004,6 +1012,11 @@ static esp_err_t status_data(httpd_req_t *r)
     cJSON_AddStringToObject(obj, "selected", selected < 0 ? "" : nodes->items[selected].name);
     const char *path = wifi_egress ? "wifi" : "host";
     cJSON_AddStringToObject(obj, "egress", path);
+    cJSON *be = cJSON_AddObjectToObject(obj, "boot_egress");
+    cJSON_AddStringToObject(be, "state", boot_egress_action_str(boot_probe.state));
+    cJSON_AddNumberToObject(be, "attempts", boot_probe.attempts);
+    cJSON_AddBoolToObject(be, "host_ok", boot_probe.host_ok);
+    cJSON_AddNumberToObject(be, "ms", boot_probe.ms);
     cJSON_AddBoolToObject(obj, "gproxy", gproxy);
     cJSON_AddBoolToObject(obj, "ap_manual", ap_manual_set && ap_manual);
     cJSON_AddStringToObject(obj, "error", last_error);
@@ -1115,12 +1128,116 @@ static const char *choose_egress(const char *name)
     xSemaphoreTake(lock, portMAX_DELAY);
     esp_err_t result = nvs_set_str(store, "egress", name);
     if (result == ESP_OK) result = nvs_commit(store);
-    if (result == ESP_OK && wifi_egress != wifi) {
-        wifi_egress = wifi;
-        stream_egress_reset();
+    if (result == ESP_OK) {
+        atomic_fetch_add(&egress_manual_gen, 1);
+        if (wifi_egress != wifi) {
+            wifi_egress = wifi;
+            stream_egress_reset();
+        }
     }
     xSemaphoreGive(lock);
+    if (result == ESP_OK) ESP_LOGI(TAG, "egress set=%s", name);
     return result == ESP_OK ? NULL : "保存代理出口失败";
+}
+
+static void apply_boot_egress(bool wifi, uint32_t expected_gen,
+                              boot_egress_action_t action, uint8_t attempts,
+                              bool host_ok, int ms)
+{
+    const char *name = wifi ? "wifi" : "host";
+    xSemaphoreTake(changes, portMAX_DELAY);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool cancelled = atomic_load(&egress_manual_gen) != expected_gen;
+    esp_err_t rc = ESP_OK;
+    if (!cancelled) {
+        rc = nvs_set_str(store, "egress", name);
+        if (rc == ESP_OK) rc = nvs_commit(store);
+        if (rc == ESP_OK) {
+            if (wifi_egress != wifi) {
+                wifi_egress = wifi;
+                stream_egress_reset();
+            }
+            boot_probe.state = action;
+            boot_probe.attempts = attempts;
+            boot_probe.host_ok = host_ok;
+            boot_probe.ms = ms;
+        }
+    }
+    xSemaphoreGive(lock);
+    xSemaphoreGive(changes);
+    if (cancelled)
+        ESP_LOGI(TAG, "boot egress: cancelled by manual change");
+    else if (rc != ESP_OK)
+        ESP_LOGW(TAG, "boot egress: NVS write failed (%s)", esp_err_to_name(rc));
+}
+
+static void boot_egress_task(void *arg)
+{
+    (void)arg;
+    uint32_t boot_gen = atomic_load(&egress_manual_gen);
+    // Allow USB enumeration and DHCP .2 lease to settle before attempt 1.
+    for (int waited = 0; waited < 5000 && !usb_gadget_link(); waited += 100) {
+        if (atomic_load(&egress_manual_gen) != boot_gen) vTaskDelete(NULL);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (usb_gadget_link()) {
+        for (int waited = 0; waited < 4000 && !usb_gadget_host_leased(); waited += 100) {
+            if (atomic_load(&egress_manual_gen) != boot_gen) vTaskDelete(NULL);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (usb_gadget_host_leased())
+            vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    boot_egress_probe_t probes[BOOT_EGRESS_MAX_ATTEMPTS] = {0};
+    for (size_t i = 0; i < BOOT_EGRESS_MAX_ATTEMPTS; ++i) {
+        if (atomic_load(&egress_manual_gen) != boot_gen) break;
+        bool link = usb_gadget_link();
+        int ms = 0;
+        bool ok = link && stream_probe_host_uplink(HOST_PROBE_TIMEOUT_MS, &ms);
+        probes[i] = (boot_egress_probe_t){.usb_link = link, .host_ok = ok};
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        boot_egress_decision_t dec = boot_egress_decide(probes, i + 1, now_ms);
+        if (dec.action == BOOT_EGRESS_HOST) {
+            ESP_LOGI(TAG, "boot egress: attempt %u OK (%dms) -> host", (unsigned)(i + 1), ms);
+            apply_boot_egress(false, boot_gen, dec.action, (uint8_t)(i + 1), true, ms);
+            break;
+        }
+        if (dec.action == BOOT_EGRESS_WIFI) {
+            ESP_LOGW(TAG, "boot egress: attempt %u failed (%dms, usb=%d) -> wifi",
+                     (unsigned)(i + 1), ms, (int)link);
+            apply_boot_egress(true, boot_gen, dec.action, (uint8_t)(i + 1), false, ms);
+            break;
+        }
+        ESP_LOGW(TAG, "boot egress: attempt %u failed (%dms, usb=%d), retrying in %ds",
+                 (unsigned)(i + 1), ms, (int)link, BOOT_EGRESS_RETRY_DELAY_MS / 1000);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        if (atomic_load(&egress_manual_gen) == boot_gen) {
+            boot_probe.state = BOOT_EGRESS_RETRY;
+            boot_probe.attempts = (uint8_t)(i + 1);
+            boot_probe.host_ok = false;
+            boot_probe.ms = ms;
+        }
+        xSemaphoreGive(lock);
+        while (esp_timer_get_time() / 1000 < dec.next_retry_ms &&
+               atomic_load(&egress_manual_gen) == boot_gen) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static esp_err_t egress_probe_handler(httpd_req_t *r)
+{
+    bool usb = usb_gadget_link();
+    int ms = 0;
+    bool ok = usb && stream_probe_host_uplink(HOST_PROBE_TIMEOUT_MS, &ms);
+    ESP_LOGI(TAG, "egress probe: ok=%d usb=%d ms=%d", (int)ok, (int)usb, ms);
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return ESP_ERR_NO_MEM;
+    cJSON_AddBoolToObject(obj, "ok", ok);
+    cJSON_AddBoolToObject(obj, "usb", usb);
+    cJSON_AddNumberToObject(obj, "ms", ms);
+    return response(r, obj);
 }
 
 static const char *set_gproxy(bool enabled)
@@ -1497,6 +1614,8 @@ static esp_err_t start_http(void)
         {.uri="/", .method=HTTP_GET, .handler=serve_file},
         {.uri="/app.js", .method=HTTP_GET, .handler=serve_file},
         {.uri="/api/nodes", .method=HTTP_GET, .handler=status_data},
+        {.uri="/api/status", .method=HTTP_GET, .handler=status_data},
+        {.uri="/api/egress/probe", .method=HTTP_GET, .handler=egress_probe_handler},
         {.uri="/save", .method=HTTP_POST, .handler=post},
         {.uri="/api/test", .method=HTTP_POST, .handler=post},
         {.uri="/api/select", .method=HTTP_POST, .handler=post},
@@ -1642,8 +1761,14 @@ esp_err_t config_web_start(node_list_t *out_nodes)
     bool want_ap = ap_manual_set ? ap_manual : !networks.count;
     if (want_ap)
         ESP_RETURN_ON_ERROR(start_ap(), TAG, "AP");
+    boot_probe.state = BOOT_EGRESS_PENDING;
+    boot_probe.attempts = 0;
+    boot_probe.host_ok = false;
+    boot_probe.ms = 0;
+    atomic_store(&egress_manual_gen, 0);
     if (xTaskCreate(dns_task, "portal-dns", 3072, NULL, 3, NULL) != pdPASS ||
-        xTaskCreate(setup_notice, "portal-info", 6144, NULL, 2, NULL) != pdPASS)
+        xTaskCreate(setup_notice, "portal-info", 6144, NULL, 2, NULL) != pdPASS ||
+        xTaskCreatePinnedToCore(boot_egress_task, "boot-egress", 5120, NULL, 3, NULL, 0) != pdPASS)
         return ESP_ERR_NO_MEM;
     return start_http();
 }

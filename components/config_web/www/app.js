@@ -3,6 +3,8 @@
    USB 网关 · ESP32-S3 —— 控制台 app.js
    Vanilla ES6+，零依赖。后端契约：
      GET  /api/nodes            status_data（?audit=1 附 nvs）
+     GET  /api/status           status_data 同构别名
+     GET  /api/egress/probe     实时探测 host 路（{ok,usb,ms}）
      POST /save                 {rules} | {sub_url[,keep_url]} | {ssid,password}
      POST /api/test             {all:true} | {name}
      POST /api/select           {name}
@@ -85,6 +87,74 @@ function countRules(text) {
 const pageSize = 12;
 const proxyAddress = '192.168.88.1:1080';
 const paths = { host: '主机网络', wifi: '自身 Wi-Fi' };
+const NAT_RECIPE_CMD = 'New-NetNat -Name EspNat -InternalIPInterfaceAddressPrefix 192.168.88.0/24';
+const EGRESS_I18N = {
+  zh: {
+    title: '切换到主机网络（host）',
+    desc: '切换后新连接将优先经 USB 主机网络出站；若 host 路不通，上游会自动兜底走自身 Wi-Fi。',
+    probeLabel: 'host 路：',
+    probing: '探测中…',
+    probeOk: (ms) => '通' + (ms > 0 ? '（' + ms + ' ms）' : ''),
+    probeFail: (usb) => (usb === false ? '不通（USB 未连接）' : '不通'),
+    reprobe: '重新探测',
+    recipeTitle: 'Windows NAT 配方（管理员 PowerShell）：',
+    recipeCopy: '复制 NAT 命令',
+    recipePrereq: '前置：需先启用 Windows 可选功能 Containers / VirtualMachinePlatform / Microsoft-Hyper-V-All（任一提供 WinNAT）。',
+    cancel: '取消',
+    confirm: '确认切换',
+    switching: '正在切换至主机网络…',
+    verifying1: '已切至 host，正在验证 host 路（第 1/2 次）…',
+    verifying2: '第 1 次不通，正在重试验证（第 2/2 次）…',
+    verifyOk: (ms) => 'host 路验证通过' + (ms > 0 ? '（' + ms + ' ms）' : ''),
+    verifyFail: 'host 路不通，档位保持 host，上游暂走 Wi-Fi',
+    toastHostOk: '已切换为主机网络，host 路连通。',
+    toastHostFail: 'host 路不通，上游暂走 Wi-Fi',
+    toastWifiOk: '代理出口已切换为自身 Wi-Fi。',
+    rowLabel: 'host 路探测',
+    bootPending: '上电探测中…',
+    bootRetrying: '首探不通，等待 30s 重试…',
+    bootOk: (ms) => '通' + (ms > 0 ? '（' + ms + ' ms）' : ''),
+    bootFailHost: '不通（上游暂走 Wi-Fi）',
+    bootFailWifi: '不通（已切至自身 Wi-Fi）',
+  },
+  en: {
+    title: 'Switch to Host Network (host)',
+    desc: 'New connections will try the USB host uplink first; if unreachable, traffic falls back to onboard Wi-Fi.',
+    probeLabel: 'Host path: ',
+    probing: 'Probing…',
+    probeOk: (ms) => 'Reachable' + (ms > 0 ? ' (' + ms + ' ms)' : ''),
+    probeFail: (usb) => (usb === false ? 'Unreachable (USB disconnected)' : 'Unreachable'),
+    reprobe: 'Re-probe',
+    recipeTitle: 'Windows NAT recipe (Admin PowerShell):',
+    recipeCopy: 'Copy NAT command',
+    recipePrereq: 'Prerequisite: enable Containers / VirtualMachinePlatform / Microsoft-Hyper-V-All (for WinNAT).',
+    cancel: 'Cancel',
+    confirm: 'Confirm',
+    switching: 'Switching to host…',
+    verifying1: 'Switched to host, verifying host path (1/2)…',
+    verifying2: 'Attempt 1 failed, retrying verification (2/2)…',
+    verifyOk: (ms) => 'Host path verified' + (ms > 0 ? ' (' + ms + ' ms)' : ''),
+    verifyFail: 'Host path unreachable; staying on host with Wi-Fi fallback',
+    toastHostOk: 'Switched to Host network; host path reachable.',
+    toastHostFail: 'Host path unreachable; upstream falling back to Wi-Fi.',
+    toastWifiOk: 'Switched egress to onboard Wi-Fi.',
+    rowLabel: 'Host path probe',
+    bootPending: 'Boot probe pending…',
+    bootRetrying: 'Attempt 1 failed, retrying in 30s…',
+    bootOk: (ms) => 'Reachable' + (ms > 0 ? ' (' + ms + ' ms)' : ''),
+    bootFailHost: 'Unreachable (Wi-Fi fallback)',
+    bootFailWifi: 'Unreachable (switched to Wi-Fi)',
+  },
+};
+function egressLang() {
+  try {
+    const q = new URLSearchParams(location.search).get('lang');
+    if (q && /^en/i.test(q)) return 'en';
+    if (q && /^zh/i.test(q)) return 'zh';
+  } catch (_) { /* ignore */ }
+  return /^en/i.test(document.documentElement.lang || '') ? 'en' : 'zh';
+}
+const et = () => EGRESS_I18N[egressLang()] || EGRESS_I18N.zh;
 const proxyHealth = { online: '已收到代理响应', ready: '就绪', off: '未就绪', failed: '上次连接失败' };
 const auditKeys = {
   wifi: 'Wi-Fi 凭据', egress: '代理出口', gproxy: '全局代理', ap_manual: '配置热点(手动)',
@@ -107,6 +177,7 @@ let offline = false;
 let booted = false;
 let subDrawerSync = null;
 let subAction = '';
+let lastHostVerify = null;
 const overlays = [];
 
 const wifiOp = (d) => (d && d.wifi) || { state: 'idle', ssid: '', error: '' };
@@ -370,12 +441,257 @@ const selectNode = (name) =>
     (prev) => { data.selected = prev; }
   );
 
+async function probeHostEgress(signal) {
+  try {
+    const resp = await fetch('/api/egress/probe', { cache: 'no-store', signal });
+    if (!resp.ok) return { ok: false, usb: !!(data && data.usb), ms: 0 };
+    const r = await resp.json();
+    return { ok: !!r.ok, usb: !!r.usb, ms: Number(r.ms) || 0 };
+  } catch (_) {
+    return { ok: false, usb: !!(data && data.usb), ms: 0 };
+  }
+}
+
+function hostProbeSummary(d) {
+  const t = et();
+  if (lastHostVerify) {
+    return lastHostVerify.ok ? t.bootOk(lastHostVerify.ms) : t.bootFailHost;
+  }
+  const be = d && d.boot_egress;
+  if (!be) return '—';
+  if (be.state === 'pending') return t.bootPending;
+  if (be.state === 'retrying') return t.bootRetrying;
+  if (be.state === 'host') return t.bootOk(be.ms);
+  if (be.state === 'wifi') return d.egress === 'wifi' ? t.bootFailWifi : t.bootFailHost;
+  return '—';
+}
+
+function openHostEgressModal() {
+  const t = et();
+  const m = el('div', null, 'modal modal-wide');
+  m.id = 'egressHostModal';
+  m.setAttribute('role', 'dialog');
+  m.setAttribute('aria-modal', 'true');
+  m.setAttribute('aria-label', t.title);
+  m.appendChild(el('div', t.title, 'm-head'));
+
+  const body = el('div', null, 'm-body');
+  body.appendChild(el('p', t.desc, ''));
+
+  const probeRow = el('div', null, 'probe-row');
+  probeRow.id = 'egressProbeRow';
+  probeRow.appendChild(el('span', t.probeLabel, 'p-lbl'));
+  const probeStatus = el('span', t.probing, 'badge info');
+  probeStatus.id = 'egressProbeStatus';
+  probeRow.appendChild(probeStatus);
+  probeRow.appendChild(el('span', '', 'spacer'));
+  const reprobeBtn = el('button', null, 'icon-btn sm');
+  reprobeBtn.id = 'egressReprobeBtn';
+  reprobeBtn.type = 'button';
+  reprobeBtn.setAttribute('aria-label', t.reprobe);
+  reprobeBtn.title = t.reprobe;
+  reprobeBtn.appendChild(icon('i-refresh'));
+  probeRow.appendChild(reprobeBtn);
+  body.appendChild(probeRow);
+
+  const recipe = el('div', null, 'recipe-box');
+  recipe.id = 'egressNatRecipe';
+  recipe.hidden = true;
+  recipe.appendChild(el('div', t.recipeTitle, 'r-title'));
+  const cmdRow = el('div', null, 'recipe-cmd');
+  const cmdCode = el('code', NAT_RECIPE_CMD, 'mono');
+  cmdCode.id = 'egressNatCmd';
+  cmdRow.appendChild(cmdCode);
+  const copyBtn = el('button', null, 'icon-btn sm');
+  copyBtn.id = 'egressNatCopy';
+  copyBtn.type = 'button';
+  copyBtn.setAttribute('aria-label', t.recipeCopy);
+  copyBtn.title = t.recipeCopy;
+  copyBtn.appendChild(icon('i-copy'));
+  copyBtn.addEventListener('click', () => copyText(NAT_RECIPE_CMD));
+  cmdRow.appendChild(copyBtn);
+  recipe.appendChild(cmdRow);
+  recipe.appendChild(el('p', t.recipePrereq, 'recipe-prereq'));
+  body.appendChild(recipe);
+
+  const verifyRow = el('div', '', 'verify-row');
+  verifyRow.id = 'egressVerifyRow';
+  verifyRow.hidden = true;
+  body.appendChild(verifyRow);
+  m.appendChild(body);
+
+  const foot = el('div', null, 'm-foot');
+  const cancel = el('button', t.cancel, 'btn');
+  cancel.id = 'egressModalCancel';
+  cancel.type = 'button';
+  const okBtn = el('button', t.confirm, 'btn primary');
+  okBtn.id = 'egressModalConfirm';
+  okBtn.type = 'button';
+  foot.appendChild(cancel);
+  foot.appendChild(okBtn);
+  m.appendChild(foot);
+
+  let closed = false;
+  let confirming = false;
+  let probeSeq = 0;
+  let ac = null;
+
+  const setProbeBadge = (state, text) => {
+    probeStatus.className = 'badge ' + state;
+    probeStatus.textContent = text;
+  };
+
+  const closeOverlay = openOverlay(m, () => {
+    closed = true;
+    if (ac) { ac.abort(); ac = null; }
+  }, 'modal-root');
+
+  const safeClose = () => {
+    if (confirming || closed) return;
+    closeOverlay();
+  };
+  cancel.addEventListener('click', safeClose);
+  const entry = overlays[overlays.length - 1];
+  if (entry) {
+    entry.scrim.removeEventListener('click', entry.close);
+    entry.scrim.addEventListener('click', safeClose);
+    const origClose = entry.close;
+    entry.close = () => { if (!confirming) origClose(); };
+  }
+
+  const runProbe = async () => {
+    if (closed || confirming) return;
+    const seq = ++probeSeq;
+    if (ac) ac.abort();
+    ac = typeof AbortController === 'function' ? new AbortController() : null;
+    clearTimeout(timer);
+    setProbeBadge('info', t.probing);
+    reprobeBtn.disabled = true;
+    reprobeBtn.classList.add('loading');
+    const res = await probeHostEgress(ac ? ac.signal : undefined);
+    if (closed || confirming || seq !== probeSeq) return;
+    ac = null;
+    reprobeBtn.disabled = false;
+    reprobeBtn.classList.remove('loading');
+    if (res.ok) {
+      setProbeBadge('success', t.probeOk(res.ms));
+      recipe.hidden = true;
+    } else {
+      setProbeBadge('danger', t.probeFail(res.usb));
+      recipe.hidden = false;
+    }
+    if (!confirming) schedule();
+  };
+
+  reprobeBtn.addEventListener('click', runProbe);
+
+  okBtn.addEventListener('click', async () => {
+    if (confirming || closed || busy) return;
+    confirming = true;
+    busy = true;
+    ++serial;
+    clearTimeout(timer);
+    if (ac) { ac.abort(); ac = null; }
+    cancel.disabled = true;
+    okBtn.disabled = true;
+    okBtn.classList.add('loading');
+    reprobeBtn.disabled = true;
+    verifyRow.hidden = false;
+    verifyRow.textContent = t.switching;
+    let switched = false;
+    try {
+      const resp = await fetch('/api/egress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'host' }),
+      });
+      const result = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (result.nodes) applyData(result);
+        toast(result.error || ('操作失败（HTTP ' + resp.status + '）'), 'error');
+        confirming = false;
+        busy = false;
+        cancel.disabled = false;
+        okBtn.disabled = false;
+        okBtn.classList.remove('loading');
+        reprobeBtn.disabled = false;
+        verifyRow.hidden = true;
+        renderAll();
+        schedule();
+        return;
+      }
+      if (result.nodes) applyData(result);
+      else if (data) data.egress = 'host';
+      switched = true;
+      renderAll();
+
+      verifyRow.textContent = t.verifying1;
+      const p1 = await probeHostEgress();
+      if (p1.ok) {
+        lastHostVerify = { ok: true, ms: p1.ms, attempts: 1 };
+        setProbeBadge('success', t.probeOk(p1.ms));
+        recipe.hidden = true;
+        verifyRow.textContent = t.verifyOk(p1.ms);
+        toast(t.toastHostOk, 'success');
+      } else {
+        setProbeBadge('danger', t.probeFail(p1.usb));
+        recipe.hidden = false;
+        verifyRow.textContent = t.verifying2;
+        await new Promise((r) => setTimeout(r, 1000));
+        const p2 = await probeHostEgress();
+        if (p2.ok) {
+          lastHostVerify = { ok: true, ms: p2.ms, attempts: 2 };
+          setProbeBadge('success', t.probeOk(p2.ms));
+          recipe.hidden = true;
+          verifyRow.textContent = t.verifyOk(p2.ms);
+          toast(t.toastHostOk, 'success');
+        } else {
+          lastHostVerify = { ok: false, ms: p2.ms, attempts: 2 };
+          setProbeBadge('danger', t.probeFail(p2.usb));
+          recipe.hidden = false;
+          verifyRow.textContent = t.verifyFail;
+          toast(t.toastHostFail, 'warning');
+        }
+      }
+    } catch (_) {
+      toast('未收到网关响应，请检查连接后重试。', 'error');
+      if (!switched) {
+        confirming = false;
+        busy = false;
+        cancel.disabled = false;
+        okBtn.disabled = false;
+        okBtn.classList.remove('loading');
+        reprobeBtn.disabled = false;
+        verifyRow.hidden = true;
+        renderAll();
+        schedule();
+        return;
+      }
+    } finally {
+      if (switched) {
+        confirming = false;
+        busy = false;
+        closeOverlay();
+        renderAll();
+        if (view === 'network') read(); else schedule();
+      }
+    }
+  });
+
+  runProbe();
+}
+
 const setEgress = (name) => {
-  if (!data || data.egress === name) return;
+  if (!data || data.egress === name || busy) return;
+  if (data.egress === 'wifi' && name === 'host') {
+    openHostEgressModal();
+    return;
+  }
+  lastHostVerify = null;
   optimisticSend(
     () => { const prev = data.egress; data.egress = name; return prev; },
     '/api/egress', { name },
-    '代理出口已保存。',
+    name === 'wifi' ? et().toastWifiOk : '代理出口已保存。',
     (prev) => { data.egress = prev; }
   );
 };
@@ -892,6 +1208,7 @@ function renderNetwork() {
     ['USB 链路', d.usb ? '已连接' : '未连接'],
     ['网关 IP', d.usb_ip || '—'],
     ['当前出口', paths[d.egress] || d.egress],
+    [et().rowLabel, hostProbeSummary(d)],
   ]);
 
   const w = wifiOp(d);

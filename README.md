@@ -77,10 +77,12 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ```
 
 On a new computer, set only the proxy above if the board already has a working
-node and can join its saved 2.4 GHz network. The default `host` mode tries USB
-first, falls back to the board's Wi-Fi on dial failure and automatically returns
-to USB after two successful probes. `wifi` uses STA directly. NVS stores the
-selection, and existing connections keep their original path.
+node and can join its saved 2.4 GHz network. On every boot the board runs a
+DNS-free literal-IP TCP probe (`223.5.5.5:53` / `1.1.1.1:53`, 3 s budget, one
+30 s retry) over USB and writes `host` or `wifi` to NVS while keeping runtime
+`host→STA` fallback active. Manual `wifi→host` switches open a confirmation
+modal with a live probe and copyable Windows NAT recipe; `host→wifi` applies
+immediately. Existing connections keep their original path.
 
 ## Web console
 
@@ -110,7 +112,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 137 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 142 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
