@@ -48,11 +48,11 @@
 | Item | Value |
 | --- | --- |
 | Board | Waveshare ESP32-S3-LCD-1.47 (ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
-| USB mode | NCM + CDC console; board `192.168.88.1/24`, host `192.168.88.2/24`, no DHCP |
+| USB mode | NCM + CDC console; board `192.168.88.1/24`, serves host `192.168.88.2/24` via DHCP (no router/DNS in offer; manual static still supported) |
 | Wi-Fi mode | 2.4 GHz STA (optional) + onboard config hotspot, both switchable in the console |
 | Buttons | BOOT = ROM download mode / reset, RESET = hardware reset |
 
-Host-side static address, NAT and egress switching: [docs/HOST-SETUP.md](docs/HOST-SETUP.md).
+Host-side USB DHCP, static fallback, NAT and egress switching: [docs/HOST-SETUP.md](docs/HOST-SETUP.md).
 
 ## Quick start
 

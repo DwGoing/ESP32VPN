@@ -43,11 +43,11 @@
 | 项 | 值 |
 | --- | --- |
 | 板子 | 微雪 ESP32-S3-LCD-1.47(ESP32-S3R8,16 MB flash,8 MB PSRAM) |
-| USB 形态 | NCM + CDC 控制台;板子 `192.168.88.1/24`、主机 `192.168.88.2/24`、无 DHCP |
+| USB 形态 | NCM + CDC 控制台;板子 `192.168.88.1/24`,经 DHCP 发主机 `192.168.88.2/24`(offer 无 router/DNS;手动静态仍可用) |
 | Wi-Fi 形态 | 2.4 GHz STA(可选)+ 板载配置热点,控制台可随时开关 |
 | 按键 | BOOT = ROM 下载模式 / 复位,RESET = 硬件复位 |
 
-主机侧静态地址、NAT 与出口切换见 [docs/HOST-SETUP.md](../../docs/HOST-SETUP.md)。
+主机侧 USB DHCP、静态回退、NAT 与出口切换见 [docs/HOST-SETUP.md](../../docs/HOST-SETUP.md)。
 
 ## 快速开始
 
