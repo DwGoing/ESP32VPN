@@ -35,10 +35,10 @@
 - 板子**不是默认网关**:链路终结在代理(port 1080 SOCKS5/HTTP/CONNECT + 网页门户),不承载全 IP 流量;不读代理的 app(游戏/部分 CLI)仍走机器自己的网 —— 即 Clash「系统代理模式」语义,而非 TUN 全覆盖;
 - 机器通常有自己的 Wi-Fi/以太网,默认路由留在本机 NIC;板的价值 = VPN 中继链路,不是唯一出口。
 
-## Backlog(未做,与「少改业务逻辑」冲突者)
+## Backlog(未做,与「少改业务逻辑」冲突者;2026-12-19 清理:余三条 = 挂起,主人发话即复活)
 - [ ] 探针记 host/STA 双路 RTT,双活时选快者(url-test 味道);
 - [ ] 换路时打断存量连接(interrupt_exist_connections 语义);
-- [ ] macOS / Linux 硬件格复跑(现按 `PLAN-USB-DRIVERLESS` 记录挂着);
+- [x] macOS / Linux 硬件格复跑 → **主人自测**(mac 预期:boot 字面 IP 探测败于 mac 默认不转发 → 判 wifi,记录实际行为即可,不算回归);
 - [ ] 路由器静态路由变体的实测(需路由器管理员权限)。
 
 ## 来源
