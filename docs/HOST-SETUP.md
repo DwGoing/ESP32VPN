@@ -32,6 +32,17 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"host"}'
 
 Wi-Fi 模式下，新建 PROXY 隧道、非 `192.168.88.0/24` 的 DIRECT 流量、GEOIP 域名解析及冷启动 SNTP 校时回退均走 STA（节点与业务域名由 STA 的 DHCP DNS 解析，IPv4 A 记录，UDP；冷启动若 `default_netif` 无公网，则经 STA 依次查询 `pool.ntp.org`、`ntp.aliyun.com`、`time.cloudflare.com`）。手动开启配置热点（`ap_manual=true`）且已保存 Wi-Fi 时，上电会以 APSTA 共存方式自动重连 STA（自动重试失败后锁存以免持续打扰，手动连接成功即清除）；订阅更新、独立节点测试与 `192.168.88.0/24` 网段直连仍走主机网络。通过 CDC 的 `PROXY ... via=... src=...` 与 `DIRECT ... via=...` 核对板端出口与源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
 
+### 裸机 boot 自动判档
+
+每次上电时（不论 NVS 当前持久档是 `host` 还是 `wifi`，也不等待 STA 连上），板子都会经 USB NCM 接口做一次**无 DNS 字面 IP TCP 探测**（主 `223.5.5.5:53`、备 `1.1.1.1:53`，总限时 3 秒，建连即关）：
+
+- **首探通**：写 NVS `egress=host`（从 `wifi` 档上电也能双向自愈回到 `host`）。
+- **首探不通**：延迟 30 秒重试一次；仍不通则写 NVS `egress=wifi`（STA 活则走板子自身 Wi-Fi；STA 未连则上游暂不可用）。
+- **探测窗口内业务不停**：首条连接照走 `host→STA` 2.5 秒快速兜底与 60 秒恢复探针。
+- **不自动从 `wifi` 慢速升级到 `host`**：`wifi` 档下如需切回 `host`，可在网页点击「主机网络」打开确认弹框 —— 弹框会实时探测一次 host 路，不通时给出 Windows NAT 配方（`New-NetNat -Name EspNat -InternalIPInterfaceAddressPrefix 192.168.88.0/24`，前置可选功能 `Containers / VirtualMachinePlatform / Microsoft-Hyper-V-All`）与复制按钮；确认后立即验证（仍不通则档位保持 `host`，上游暂由兜底走 Wi-Fi）；取消则留在 `wifi`。从 `host` 切到 `wifi` 不弹框直接生效。
+
+实测日志与弹框截图见 [Boot Egress 探测记录](PLAN-BOOT-EGRESS-PROBE.md)。
+
 ## USB 链路 DHCP（默认）
 
 板子在 USB NCM 接口上运行 DHCP 服务器，地址池钉死为 `192.168.88.2`–`192.168.88.2`，offer 不带 router（网关）和 DNS，不会抢占主机默认路由或覆盖主机 DNS。NCM MAC 由板子稳定派生，同一主机拔插后会稳定重得 `192.168.88.2`。
