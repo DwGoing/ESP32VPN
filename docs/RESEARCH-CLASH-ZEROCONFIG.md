@@ -40,6 +40,7 @@
 - [ ] 换路时打断存量连接(interrupt_exist_connections 语义);
 - [x] macOS / Linux 硬件格复跑 → **主人自测**(mac 预期:boot 字面 IP 探测败于 mac 默认不转发 → 判 wifi,记录实际行为即可,不算回归);
 - [ ] 路由器静态路由变体的实测(需路由器管理员权限)。
+- [ ] 代理口服务自家门户:target = 192.168.88.x 时 `proxy_usb_local` 走 USB_NCM 自拨自机 IP 挂死(curl 000);现用浏览器 bypass(`ProxyOverride=192.168.88.1;192.168.88.2;<local>`)绕过,固件侧应在 proxy_srv 本地直服门户。
 
 ## 来源
 ProxyHive《System proxy vs TUN mode vs per-app rules》;Clash Verge 指南《System Proxy vs TUN Mode》;clashpark《Clash 的 TUN 模式》(协议栈 system/gvisor/mixed/mips、auto-route/strict-route);metacubex wiki TUN 页(per-platform 实现与权限表);sing-box internals《Outbound Groups: Selector and URLTest》《TUN listener L3》;Clash 组语义文章群(url-test/fallback/load-balance、halving MA、tolerance、no-failback)。
