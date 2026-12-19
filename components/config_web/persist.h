@@ -71,6 +71,14 @@ static inline wifi_idle_action_t wifi_idle_action(unsigned saved_count, bool ap_
     return ap_manual_off ? WIFI_ACTION_NONE : WIFI_ACTION_START_AP;
 }
 
+static inline bool wifi_should_auto_join(bool portal, bool ap_manual_on, bool sta_auto_failed,
+                                         unsigned saved_count, bool sta_manual_off)
+{
+    if (saved_count == 0 || sta_manual_off) return false;
+    if (!portal) return true;
+    return ap_manual_on && !sta_auto_failed;
+}
+
 static inline const char *active_wifi_ssid(bool sta_up, const char *connected, const networks_t *n)
 {
     if (!sta_up) return "";

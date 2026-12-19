@@ -361,6 +361,16 @@ static void geoip_cache_lru_eviction(void)
     TEST_ASSERT_TRUE(ok);
 }
 
+static void direct_via_wifi_keeps_usb_subnet_local(void)
+{
+    TEST_ASSERT_FALSE(proxy_direct_via_wifi(false, "example.com"));
+    TEST_ASSERT_FALSE(proxy_direct_via_wifi(true, "192.168.88.2"));
+    TEST_ASSERT_FALSE(proxy_direct_via_wifi(true, "192.168.88.1"));
+    TEST_ASSERT_FALSE(proxy_direct_via_wifi(true, NULL));
+    TEST_ASSERT_TRUE(proxy_direct_via_wifi(true, "example.com"));
+    TEST_ASSERT_TRUE(proxy_direct_via_wifi(true, "10.0.0.2"));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -382,5 +392,6 @@ int main(void)
     RUN_TEST(geoip_out_falls_through_to_proxy);
     RUN_TEST(geoip_dns_failure_negative_cache);
     RUN_TEST(geoip_cache_lru_eviction);
+    RUN_TEST(direct_via_wifi_keeps_usb_subnet_local);
     return UNITY_END();
 }
