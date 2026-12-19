@@ -1,6 +1,7 @@
 #include "usb_gadget.h"
 #include "usb_address.h"
 #include "tusb_conf.h"
+#include "usb_msos20.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
@@ -34,16 +35,6 @@
 static const char *TAG = "usbncm";
 static esp_netif_t *usb;
 static dhcps_t *usb_dhcps;
-// TinyUSB RNDIS (ECM/RNDIS mode) requires this client-provided array (net_device.h).
-uint8_t tud_network_mac_address[6];
-
-#if !CFG_TUD_NCM
-// usb_descriptors.c only ships tusb_get_mac_string_id() in NCM mode, but the wrapper's
-// net glue calls it. ECM/RNDIS descriptors reference no MAC string, so reuse the serial
-// slot (index 3, STRID_SERIAL): it stays unreferenced by the net path and merely makes
-// the board's USB serial string show its MAC instead of the placeholder.
-uint8_t tusb_get_mac_string_id(void) { return 3; }
-#endif
 static atomic_bool download;
 
 bool usb_gadget_link(void)
@@ -122,8 +113,7 @@ static void link_task(void *arg)
             ESP_LOGI(TAG, "static ip=" IPSTR " gw=" IPSTR " default=%d",
                      IP2STR(&ip.ip), IP2STR(&ip.gw), esp_netif_get_default_netif() == usb);
             if (!usb_dhcps) {
-                // Boot-time start races the host bringing the link up (ECM links later than
-                // NCM); retry on the 2 s log cadence until the server sticks.
+                // Boot-time start may race netif bring-up; retry on the 2 s log cadence until dhcps sticks.
                 esp_err_t rc = esp_netif_tcpip_exec(start_usb_dhcps, usb);
                 if (rc != ESP_OK)
                     ESP_LOGW(TAG, "usb dhcps retry: %s", esp_err_to_name(rc));
@@ -185,53 +175,59 @@ static esp_err_t start_usb_dhcps(void *ctx)
     return ESP_OK;
 }
 
-#if CONFIG_TINYUSB_NET_MODE_ECM_RNDIS
-// esp_tinyusb 2.4.0 ships the ECM/RNDIS class glue but gates every net-interface
-// descriptor in its table on CFG_TUD_NCM, so the wire would carry CDC alone and
-// neither host binds an Ethernet adapter. Feed the composite descriptor
-// ourselves: CDC-ACM console + RNDIS Ethernet (Windows binds RNDIS in-box).
-enum {
-    ITF_CDC = 0,
-    ITF_CDC_DATA,
-    ITF_RNDIS,
-    ITF_RNDIS_DATA,
-    ITF_NUM_TOTAL,
-};
-enum {
-    STRID_LANGID = 0,
-    STRID_MANUFACTURER,
-    STRID_PRODUCT,
-    STRID_SERIAL,
-    STRID_CDC_INTERFACE,
-    STRID_RNDIS_INTERFACE,
-    USB_DESC_STR_COUNT,
-};
-enum {
-    EPNUM_CDC_NOTIF = 1,
-    EPNUM_CDC,
-    EPNUM_RNDIS_NOTIF,
-    EPNUM_RNDIS,
+// Supply a custom device descriptor (bcdUSB 0x0201 + distinct PID 0x4021) alongside BOS
+// and MS OS 2.0 callbacks so Windows 10 (1903+)/11 auto-bind inbox UsbNcm.sys (WINNCM)
+// while macOS (AppleUSBNCM) and Linux (cdc_ncm) bind standard CDC-NCM natively.
+// Config and string descriptors stay on esp_tinyusb's built-in CDC+NCM defaults.
+static const tusb_desc_device_t usb_desc_device = {
+    .bLength            = sizeof(tusb_desc_device_t),
+    .bDescriptorType    = TUSB_DESC_DEVICE,
+    .bcdUSB             = USB_DESC_BCD_USB_BOS,
+    .bDeviceClass       = TUSB_CLASS_MISC,
+    .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol    = MISC_PROTOCOL_IAD,
+    .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
+#if CONFIG_TINYUSB_DESC_USE_ESPRESSIF_VID
+    .idVendor           = TINYUSB_ESPRESSIF_VID,
+#else
+    .idVendor           = CONFIG_TINYUSB_DESC_CUSTOM_VID,
+#endif
+    .idProduct          = USB_DESC_PID_CDC_NCM,
+    .bcdDevice          = CONFIG_TINYUSB_DESC_BCD_DEVICE,
+    .iManufacturer      = 0x01,
+    .iProduct           = 0x02,
+    .iSerialNumber      = 0x03,
+    .bNumConfigurations = 0x01,
 };
 
-const char *usb_desc_strings[USB_DESC_STR_COUNT] = {
-    (const char[]){0x09, 0x04},               // 0: English (US)
-    CONFIG_TINYUSB_DESC_MANUFACTURER_STRING,  // 1: Manufacturer
-    CONFIG_TINYUSB_DESC_PRODUCT_STRING,       // 2: Product
-    CONFIG_TINYUSB_DESC_SERIAL_STRING,        // 3: Serial
-    CONFIG_TINYUSB_DESC_CDC_STRING,           // 4: CDC interface
-    "RNDIS Ethernet",                         // 5: RNDIS interface
-};
+static const uint8_t usb_desc_bos[] = { USB_DESC_BOS_INIT };
+static const uint8_t usb_desc_ms_os_20[] = { USB_DESC_MS_OS_20_INIT(USB_MS_OS_20_NCM_FIRST_ITF) };
 
-uint8_t const usb_desc_fs_cfg[] = {
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0,
-                          TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_RNDIS_DESC_LEN,
-                          TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
-    TUD_CDC_DESCRIPTOR(ITF_CDC, STRID_CDC_INTERFACE, 0x80 | EPNUM_CDC_NOTIF, 8,
-                       EPNUM_CDC, 0x80 | EPNUM_CDC, 64),
-    TUD_RNDIS_DESCRIPTOR(ITF_RNDIS, STRID_RNDIS_INTERFACE, 0x80 | EPNUM_RNDIS_NOTIF, 8,
-                         EPNUM_RNDIS, 0x80 | EPNUM_RNDIS, 64),
-};
-#endif // CONFIG_TINYUSB_NET_MODE_ECM_RNDIS
+_Static_assert(sizeof(usb_desc_bos) == USB_BOS_TOTAL_LEN, "BOS descriptor length mismatch");
+_Static_assert(USB_BOS_TOTAL_LEN == TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN,
+               "BOS descriptor must match TinyUSB MS OS 2.0 macro sizes");
+_Static_assert(sizeof(usb_desc_ms_os_20) == USB_MS_OS_20_DESC_LEN, "MS OS 2.0 length mismatch");
+
+uint8_t const *tud_descriptor_bos_cb(void)
+{
+    return usb_desc_bos;
+}
+
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
+{
+    if (stage != CONTROL_STAGE_SETUP) {
+        return true;
+    }
+    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR &&
+        request->bmRequestType_bit.direction == TUSB_DIR_IN &&
+        request->bRequest == USB_MS_OS_20_VENDOR_CODE &&
+        request->wValue == 0 &&
+        request->wIndex == USB_MS_OS_20_DESCRIPTOR_INDEX) {
+        return tud_control_xfer(rhport, request, (void *)(uintptr_t)usb_desc_ms_os_20,
+                                sizeof(usb_desc_ms_os_20));
+    }
+    return false;
+}
 
 esp_err_t usb_gadget_start(esp_netif_t **out_netif)
 {
@@ -254,7 +250,6 @@ esp_err_t usb_gadget_start(esp_netif_t **out_netif)
     tinyusb_net_config_t net = {.on_recv_callback = receive};
     ESP_RETURN_ON_ERROR(esp_read_mac(eth.mac, ESP_MAC_ETH), TAG, "MAC");
     usb_address_pair(eth.mac, net.mac_addr);
-    ESP_RETURN_ON_ERROR(esp_read_mac(tud_network_mac_address, ESP_MAC_ETH), TAG, "rndis mac");
     const esp_netif_driver_ifconfig_t driver = {
         .handle = &usb, .transmit = transmit, .driver_free_rx_buffer = release_rx,
     };
@@ -276,11 +271,7 @@ esp_err_t usb_gadget_start(esp_netif_t **out_netif)
     tinyusb_config_t dev = TINYUSB_DEFAULT_CONFIG();
     // Separate USB NCM handling onto core 0 so relay TLS crypto on core 1 does not starve it.
     dev.task.xCoreID = 0;
-#if CONFIG_TINYUSB_NET_MODE_ECM_RNDIS
-    dev.descriptor.full_speed_config = usb_desc_fs_cfg;
-    dev.descriptor.string = usb_desc_strings;
-    dev.descriptor.string_count = USB_DESC_STR_COUNT;
-#endif
+    dev.descriptor.device = &usb_desc_device;
     ESP_RETURN_ON_ERROR(tinyusb_driver_install(&dev), TAG, "USB");
     net.user_context = usb;
     ESP_RETURN_ON_ERROR(tinyusb_net_init(&net), TAG, "NCM");
