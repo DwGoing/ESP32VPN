@@ -1236,6 +1236,7 @@ static esp_err_t post(httpd_req_t *r)
         pos += n;
     }
     cJSON *body = cJSON_ParseWithOpts(raw, NULL, true);
+    ESP_LOGI("post", "%s len=%u raw='%s'", r->uri, (unsigned)r->content_len, raw);
     free(raw);
     if (!cJSON_IsObject(body)) {
         cJSON_Delete(body);
