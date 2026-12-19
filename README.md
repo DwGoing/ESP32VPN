@@ -116,7 +116,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 146 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 153 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

@@ -196,6 +196,27 @@ static void serve(int fd, uint8_t *buf)
 
     proxy_target_t target;
     if (proxy_handshake(fd, &target)) return;
+    char self_ip[INET_ADDRSTRLEN] = "";
+    struct sockaddr_in local_addr = {0};
+    socklen_t local_len = sizeof local_addr;
+    if (!getsockname(fd, (struct sockaddr *)&local_addr, &local_len) &&
+        local_addr.sin_family == AF_INET)
+        inet_ntop(AF_INET, &local_addr.sin_addr, self_ip, sizeof self_ip);
+    proxy_local_action_t local_act = proxy_local_portal_action(target.host, target.port, self_ip);
+    if (local_act == PROXY_LOCAL_PORTAL && config.serve_local_portal) {
+        bool ready = target.http_plain ? true : (proxy_reply(fd, target.socks, true) == 0);
+        if (ready) {
+            ESP_LOGI("proxy", "%s LOCAL port=%u via=LOCAL_PORTAL", proto_label(&target), target.port);
+            config.serve_local_portal(fd, target.http_plain ? target.replay : NULL,
+                                      target.http_plain ? target.replay_len : 0);
+        }
+        return;
+    }
+    if (local_act != PROXY_LOCAL_NONE) {
+        ESP_LOGW("proxy", "%s LOCAL port=%u rejected via=LOCAL_PORTAL", proto_label(&target), target.port);
+        proxy_reply(fd, target.socks, false);
+        return;
+    }
     bool need_geoip = false;
     routing_action_t action = ROUTE_DIRECT;
     if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);

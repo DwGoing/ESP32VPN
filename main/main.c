@@ -68,6 +68,7 @@ esp_err_t app_boot(void)
     proxy_cfg_t proxy = {
         .listen_port = PROXY_LISTEN_PORT, .accept_client = config_proxy_client,
         .current_node = config_current_node,
+        .serve_local_portal = config_serve_local_portal,
     };
     proxy.rules = config_rules(&proxy.rules_lock);
     proxy.gproxy = config_gproxy();

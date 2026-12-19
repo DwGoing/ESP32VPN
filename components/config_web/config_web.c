@@ -1,5 +1,6 @@
 #include "config_web.h"
 #include "async_ops.h"
+#include "local_portal.h"
 #include "portal.h"
 #include "ingress.h"
 #include "persist.h"
@@ -43,8 +44,9 @@
 #define STA_ABORT BIT1
 #define PORTAL_IP "192.168.4.1"
 static esp_netif_t *ap, *sta;
+static httpd_handle_t web_server;
 static EventGroupHandle_t wifi_bits;
-static SemaphoreHandle_t lock, wifi_lock;
+static SemaphoreHandle_t lock, wifi_lock, local_portal_lock;
 static async_ops_t async_ops;
 static node_list_t *nodes;
 static int selected = -1;
@@ -939,16 +941,61 @@ static void ops_on_dl_done(async_dl_kind_t kind, const char *error, void *ctx)
     record_error(error);
 }
 
-static esp_err_t response(httpd_req_t *r, cJSON *object)
+typedef struct {
+    const char *status_text;
+    const char *content_type;
+    bool no_store;
+    bool frame_deny;
+    char *body;
+    size_t body_len;
+    bool body_owned;
+} local_resp_t;
+
+static void local_resp_free(local_resp_t *resp)
+{
+    if (resp->body_owned) free(resp->body);
+    memset(resp, 0, sizeof *resp);
+}
+
+static void local_resp_set_text(local_resp_t *resp, const char *status_text,
+                                const char *content_type, const char *text, bool no_store)
+{
+    local_resp_free(resp);
+    resp->status_text = status_text;
+    resp->content_type = content_type;
+    resp->no_store = no_store;
+    if (text) {
+        resp->body = (char *)text;
+        resp->body_len = strlen(text);
+    }
+}
+
+static esp_err_t local_resp_set_json(local_resp_t *resp, const char *status_text, cJSON *object)
 {
     char *json = cJSON_PrintUnformatted(object);
     cJSON_Delete(object);
-    if (!json) return ESP_ERR_NO_MEM;
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    esp_err_t result = httpd_resp_sendstr(r, json);
-    free(json);
-    return result;
+    if (!json) {
+        local_resp_set_text(resp, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Out of memory", true);
+        return ESP_ERR_NO_MEM;
+    }
+    local_resp_free(resp);
+    resp->status_text = status_text ? status_text : "200 OK";
+    resp->content_type = "application/json";
+    resp->no_store = true;
+    resp->body = json;
+    resp->body_len = strlen(json);
+    resp->body_owned = true;
+    return ESP_OK;
+}
+
+static esp_err_t local_resp_send_httpd(httpd_req_t *r, const local_resp_t *resp)
+{
+    if (resp->status_text) httpd_resp_set_status(r, resp->status_text);
+    if (resp->content_type) httpd_resp_set_type(r, resp->content_type);
+    if (resp->no_store) httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    if (resp->frame_deny) httpd_resp_set_hdr(r, "X-Frame-Options", "DENY");
+    return httpd_resp_send(r, resp->body ? resp->body : "", (ssize_t)resp->body_len);
 }
 
 // Compare actual NVS values on demand without returning passwords or subscription links.
@@ -963,11 +1010,14 @@ static bool stored(nvs_handle_t handle, const char *key, const void *data, size_
     return match;
 }
 
-static esp_err_t status_data(httpd_req_t *r)
+static esp_err_t build_status_resp(const char *uri, const char *status_text, local_resp_t *out)
 {
     node_filter_t filter;
-    if (!parse_filter(&filter, r->uri))
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Invalid query");
+    if (!parse_filter(&filter, uri)) {
+        local_resp_set_text(out, "400 Bad Request", "text/plain; charset=utf-8",
+                            "Invalid query", true);
+        return ESP_OK;
+    }
     cJSON *obj = cJSON_CreateObject();
     cJSON *list = cJSON_AddArrayToObject(obj, "nodes");
     cJSON_AddBoolToObject(obj, "sta", (xEventGroupGetBits(wifi_bits) & STA_UP) != 0);
@@ -1078,7 +1128,16 @@ static esp_err_t status_data(httpd_req_t *r)
         cJSON_AddBoolToObject(audit, "geoip_blob", geoip_blob_ok);
     }
     xSemaphoreGive(lock);
-    return response(r, obj);
+    return local_resp_set_json(out, status_text, obj);
+}
+
+static esp_err_t status_data(httpd_req_t *r)
+{
+    local_resp_t resp = {0};
+    esp_err_t rc = build_status_resp(r->uri, "200 OK", &resp);
+    if (rc == ESP_OK) rc = local_resp_send_httpd(r, &resp);
+    local_resp_free(&resp);
+    return rc;
 }
 
 static const char *text_field(cJSON *obj, const char *key)
@@ -1231,18 +1290,31 @@ static void boot_egress_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static esp_err_t egress_probe_handler(httpd_req_t *r)
+static esp_err_t build_egress_probe_resp(local_resp_t *out)
 {
     bool usb = usb_gadget_link();
     int ms = 0;
     bool ok = usb && stream_probe_host_uplink(HOST_PROBE_TIMEOUT_MS, &ms);
     ESP_LOGI(TAG, "egress probe: ok=%d usb=%d ms=%d", (int)ok, (int)usb, ms);
     cJSON *obj = cJSON_CreateObject();
-    if (!obj) return ESP_ERR_NO_MEM;
+    if (!obj) {
+        local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Out of memory", true);
+        return ESP_ERR_NO_MEM;
+    }
     cJSON_AddBoolToObject(obj, "ok", ok);
     cJSON_AddBoolToObject(obj, "usb", usb);
     cJSON_AddNumberToObject(obj, "ms", ms);
-    return response(r, obj);
+    return local_resp_set_json(out, "200 OK", obj);
+}
+
+static esp_err_t egress_probe_handler(httpd_req_t *r)
+{
+    local_resp_t resp = {0};
+    esp_err_t rc = build_egress_probe_resp(&resp);
+    if (rc == ESP_OK) rc = local_resp_send_httpd(r, &resp);
+    local_resp_free(&resp);
+    return rc;
 }
 
 static const char *set_gproxy(bool enabled)
@@ -1310,33 +1382,31 @@ static const char *forget_wifi_named(const char *name)
 }
 
 // Resolve by name after obtaining the same lock used for subscription refresh.
-static esp_err_t select_item(const char *name, const char *(*apply)(const char *), httpd_req_t *request)
+static esp_err_t select_item_resp(const char *name, const char *(*apply)(const char *),
+                                  local_resp_t *out)
 {
     if (!name) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(changes, portMAX_DELAY);
     const char *error = apply(name);
     record_error(error);
-    esp_err_t result = error ? ESP_FAIL : ESP_OK;
-    if (request) {
-        if (error) httpd_resp_set_status(request, "422 Unprocessable Entity");
-        result = status_data(request);
-    }
+    esp_err_t result = build_status_resp("/api/status", error ? "422 Unprocessable Entity" : "200 OK", out);
     xSemaphoreGive(changes);
     return result;
 }
 
-static esp_err_t send_async_result(httpd_req_t *r, async_start_result_t res, bool is_geoip)
+static esp_err_t send_async_result_resp(async_start_result_t res, bool is_geoip, local_resp_t *out)
 {
-    if (res.http_status == 202) {
-        httpd_resp_set_status(r, "202 Accepted");
-        return status_data(r);
-    }
+    if (res.http_status == 202)
+        return build_status_resp("/api/status", "202 Accepted", out);
     if (res.http_status == 409) {
-        httpd_resp_set_status(r, "409 Conflict");
         cJSON *obj = cJSON_CreateObject();
-        if (!obj) return ESP_ERR_NO_MEM;
+        if (!obj) {
+            local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                "Out of memory", true);
+            return ESP_ERR_NO_MEM;
+        }
         cJSON_AddStringToObject(obj, "error", res.error ? res.error : "同步进行中");
-        return response(r, obj);
+        return local_resp_set_json(out, "409 Conflict", obj);
     }
     if (is_geoip) {
         xSemaphoreTake(lock, portMAX_DELAY);
@@ -1344,95 +1414,100 @@ static esp_err_t send_async_result(httpd_req_t *r, async_start_result_t res, boo
         xSemaphoreGive(lock);
     }
     record_error(res.error);
-    httpd_resp_set_status(r, res.http_status == 500 ? "500 Internal Server Error"
-                                                    : "422 Unprocessable Entity");
-    return status_data(r);
+    return build_status_resp("/api/status",
+                             res.http_status == 500 ? "500 Internal Server Error"
+                                                    : "422 Unprocessable Entity",
+                             out);
 }
 
-static esp_err_t post(httpd_req_t *r)
+static esp_err_t handle_post_resp(const char *path, const char *type,
+                                  const char *raw, size_t raw_len, local_resp_t *out)
 {
-    char type[64];
-    if (httpd_req_get_hdr_value_str(r, "Content-Type", type, sizeof type) != ESP_OK ||
-        strcmp(type, "application/json") || !r->content_len || r->content_len > 36864)
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Expected JSON");
-    char *raw = heap_caps_calloc(1, r->content_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!raw) return ESP_ERR_NO_MEM;
-    size_t pos = 0;
-    while (pos < r->content_len) {
-        int n = httpd_req_recv(r, raw + pos, r->content_len - pos);
-        if (n <= 0) { free(raw); return ESP_FAIL; }
-        pos += n;
+    if (!path || !type || strcmp(type, "application/json") ||
+        !raw || !raw_len || raw_len > LOCAL_PORTAL_MAX_BODY) {
+        local_resp_set_text(out, "400 Bad Request", "text/plain; charset=utf-8",
+                            "Expected JSON", true);
+        return ESP_OK;
     }
     cJSON *body = cJSON_ParseWithOpts(raw, NULL, true);
-    ESP_LOGI("post", "%s len=%u raw='%s'", r->uri, (unsigned)r->content_len, raw);
-    free(raw);
+    ESP_LOGI("post", "%s len=%u raw='%s'", path, (unsigned)raw_len, raw);
     if (!cJSON_IsObject(body)) {
         cJSON_Delete(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        local_resp_set_text(out, "400 Bad Request", "text/plain; charset=utf-8",
+                            "Invalid JSON", true);
+        return ESP_OK;
     }
-    if (!strcmp(r->uri, "/api/test")) {
+    if (!strcmp(path, "/api/test")) {
         xSemaphoreTake(lock, portMAX_DELAY);
         const char *error = start_tests(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "all")),
                                         text_field(body, "name"));
         xSemaphoreGive(lock);
         cJSON_Delete(body);
         if (error) {
-            httpd_resp_set_status(r, "409 Conflict");
             cJSON *obj = cJSON_CreateObject();
+            if (!obj) {
+                local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                    "Out of memory", true);
+                return ESP_ERR_NO_MEM;
+            }
             cJSON_AddStringToObject(obj, "error", error);
-            return response(r, obj);
+            return local_resp_set_json(out, "409 Conflict", obj);
         }
-        httpd_resp_set_status(r, "202 Accepted");
-        return status_data(r);
+        return build_status_resp("/api/status", "202 Accepted", out);
     }
-    if (!strcmp(r->uri, "/api/gproxy")) {
+    if (!strcmp(path, "/api/gproxy")) {
         cJSON *val = cJSON_GetObjectItemCaseSensitive(body, "gproxy");
         if (!val) val = cJSON_GetObjectItemCaseSensitive(body, "enabled");
         if (!cJSON_IsBool(val)) {
             cJSON_Delete(body);
-            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Expected boolean");
+            local_resp_set_text(out, "400 Bad Request", "text/plain; charset=utf-8",
+                                "Expected boolean", true);
+            return ESP_OK;
         }
         bool enabled = cJSON_IsTrue(val);
         cJSON_Delete(body);
         xSemaphoreTake(changes, portMAX_DELAY);
         const char *error = set_gproxy(enabled);
         record_error(error);
-        if (error) httpd_resp_set_status(r, "422 Unprocessable Entity");
-        esp_err_t result = status_data(r);
+        esp_err_t result = build_status_resp("/api/status",
+                                             error ? "422 Unprocessable Entity" : "200 OK", out);
         xSemaphoreGive(changes);
         return result;
     }
-    if (!strcmp(r->uri, "/api/ap")) {
+    if (!strcmp(path, "/api/ap")) {
         cJSON *val = cJSON_GetObjectItemCaseSensitive(body, "on");
         if (!cJSON_IsBool(val)) {
             cJSON_Delete(body);
-            httpd_resp_set_status(r, "422 Unprocessable Entity");
             cJSON *obj = cJSON_CreateObject();
-            if (!obj) return ESP_ERR_NO_MEM;
+            if (!obj) {
+                local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                    "Out of memory", true);
+                return ESP_ERR_NO_MEM;
+            }
             cJSON_AddStringToObject(obj, "error", "Expected boolean");
-            return response(r, obj);
+            return local_resp_set_json(out, "422 Unprocessable Entity", obj);
         }
         bool on = cJSON_IsTrue(val);
         cJSON_Delete(body);
         xSemaphoreTake(changes, portMAX_DELAY);
         const char *error = ap_set(on);
         record_error(error);
-        if (error) httpd_resp_set_status(r, "422 Unprocessable Entity");
-        esp_err_t result = status_data(r);
+        esp_err_t result = build_status_resp("/api/status",
+                                             error ? "422 Unprocessable Entity" : "200 OK", out);
         xSemaphoreGive(changes);
         return result;
     }
-    if (!strcmp(r->uri, "/api/sta_disc")) {
+    if (!strcmp(path, "/api/sta_disc")) {
         cJSON_Delete(body);
         xSemaphoreTake(changes, portMAX_DELAY);
         const char *error = sta_disc();
         record_error(error);
-        if (error) httpd_resp_set_status(r, "422 Unprocessable Entity");
-        esp_err_t result = status_data(r);
+        esp_err_t result = build_status_resp("/api/status",
+                                             error ? "422 Unprocessable Entity" : "200 OK", out);
         xSemaphoreGive(changes);
         return result;
     }
-    if (!strcmp(r->uri, "/api/geoip")) {
+    if (!strcmp(path, "/api/geoip")) {
         char cur_url[1025];
         xSemaphoreTake(lock, portMAX_DELAY);
         strlcpy(cur_url, geoip_url, sizeof cur_url);
@@ -1444,9 +1519,9 @@ static esp_err_t post(httpd_req_t *r)
             geoip_error[0] = 0;
             xSemaphoreGive(lock);
         }
-        return send_async_result(r, res, true);
+        return send_async_result_resp(res, true, out);
     }
-    if (!strcmp(r->uri, "/api/sta")) {
+    if (!strcmp(path, "/api/sta")) {
         const char *name = text_field(body, "name");
         network_t net = {0};
         bool found = false;
@@ -1462,31 +1537,40 @@ static esp_err_t post(httpd_req_t *r)
         cJSON_Delete(body);
         if (!found) {
             record_error("网络不存在");
-            httpd_resp_set_status(r, "422 Unprocessable Entity");
-            return status_data(r);
+            return build_status_resp("/api/status", "422 Unprocessable Entity", out);
         }
-        return send_async_result(r, async_ops_start_wifi(&async_ops, net.ssid, net.password, true), false);
+        return send_async_result_resp(async_ops_start_wifi(&async_ops, net.ssid, net.password, true),
+                                      false, out);
     }
-    if (!strcmp(r->uri, "/api/wifi_del")) {
+    if (!strcmp(path, "/api/wifi_del")) {
         if (async_ops_wifi_busy(&async_ops)) {
             cJSON_Delete(body);
-            httpd_resp_set_status(r, "409 Conflict");
             cJSON *obj = cJSON_CreateObject();
-            if (!obj) return ESP_ERR_NO_MEM;
+            if (!obj) {
+                local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                    "Out of memory", true);
+                return ESP_ERR_NO_MEM;
+            }
             cJSON_AddStringToObject(obj, "error", "请等待连接结束");
-            return response(r, obj);
+            return local_resp_set_json(out, "409 Conflict", obj);
         }
-        esp_err_t result = select_item(text_field(body, "name"), forget_wifi_named, r);
+        esp_err_t result = select_item_resp(text_field(body, "name"), forget_wifi_named, out);
         cJSON_Delete(body);
         return result;
     }
     const char *(*apply)(const char *) = NULL;
-    if (!strcmp(r->uri, "/api/select")) apply = choose;
-    if (!strcmp(r->uri, "/api/egress")) apply = choose_egress;
+    if (!strcmp(path, "/api/select")) apply = choose;
+    if (!strcmp(path, "/api/egress")) apply = choose_egress;
     if (apply) {
-        esp_err_t result = select_item(text_field(body, "name"), apply, r);
+        esp_err_t result = select_item_resp(text_field(body, "name"), apply, out);
         cJSON_Delete(body);
         return result;
+    }
+    if (strcmp(path, "/save")) {
+        cJSON_Delete(body);
+        local_resp_set_text(out, "404 Not Found", "text/plain; charset=utf-8",
+                            "Not found", true);
+        return ESP_OK;
     }
     cJSON *rules_field = cJSON_GetObjectItemCaseSensitive(body, "rules");
     const char *ssid = text_field(body, "ssid");
@@ -1500,8 +1584,8 @@ static esp_err_t post(httpd_req_t *r)
         if (error || (!*ssid && !*sub_url)) {
             cJSON_Delete(body);
             record_error(error);
-            if (error) httpd_resp_set_status(r, "422 Unprocessable Entity");
-            return status_data(r);
+            return build_status_resp("/api/status",
+                                     error ? "422 Unprocessable Entity" : "200 OK", out);
         }
     }
     char cur_sub[1025];
@@ -1511,7 +1595,8 @@ static esp_err_t post(httpd_req_t *r)
     if (*ssid && *sub_url) {
         if (!async_sub_url_valid(sub_url)) {
             cJSON_Delete(body);
-            return send_async_result(r, (async_start_result_t){422, "请输入 HTTP 或 HTTPS 订阅链接"}, false);
+            return send_async_result_resp((async_start_result_t){422, "请输入 HTTP 或 HTTPS 订阅链接"},
+                                          false, out);
         }
         xSemaphoreTake(lock, portMAX_DELAY);
         const char *conflict = async_ops.wifi.state == ASYNC_WIFI_CONNECTING ? "Wi-Fi 连接进行中" :
@@ -1520,25 +1605,47 @@ static esp_err_t post(httpd_req_t *r)
         xSemaphoreGive(lock);
         if (conflict) {
             cJSON_Delete(body);
-            return send_async_result(r, (async_start_result_t){409, conflict}, false);
+            return send_async_result_resp((async_start_result_t){409, conflict}, false, out);
         }
         async_start_result_t wr = async_ops_start_wifi(&async_ops, ssid, password, false);
         if (wr.http_status != 202) {
             cJSON_Delete(body);
-            return send_async_result(r, wr, false);
+            return send_async_result_resp(wr, false, out);
         }
         async_start_result_t sr = async_ops_start_sub(&async_ops, sub_url, cur_sub, keep_url);
         cJSON_Delete(body);
-        return send_async_result(r, sr, false);
+        return send_async_result_resp(sr, false, out);
     }
     if (*ssid) {
         async_start_result_t res = async_ops_start_wifi(&async_ops, ssid, password, false);
         cJSON_Delete(body);
-        return send_async_result(r, res, false);
+        return send_async_result_resp(res, false, out);
     }
     async_start_result_t res = async_ops_start_sub(&async_ops, sub_url, cur_sub, keep_url);
     cJSON_Delete(body);
-    return send_async_result(r, res, false);
+    return send_async_result_resp(res, false, out);
+}
+
+static esp_err_t post(httpd_req_t *r)
+{
+    char type[64];
+    if (httpd_req_get_hdr_value_str(r, "Content-Type", type, sizeof type) != ESP_OK ||
+        strcmp(type, "application/json") || !r->content_len || r->content_len > LOCAL_PORTAL_MAX_BODY)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Expected JSON");
+    char *raw = heap_caps_calloc(1, r->content_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!raw) return ESP_ERR_NO_MEM;
+    size_t pos = 0;
+    while (pos < r->content_len) {
+        int n = httpd_req_recv(r, raw + pos, r->content_len - pos);
+        if (n <= 0) { free(raw); return ESP_FAIL; }
+        pos += n;
+    }
+    local_resp_t resp = {0};
+    esp_err_t rc = handle_post_resp(r->uri, type, raw, r->content_len, &resp);
+    free(raw);
+    if (rc == ESP_OK) rc = local_resp_send_httpd(r, &resp);
+    local_resp_free(&resp);
+    return rc;
 }
 
 static esp_err_t serve_file(httpd_req_t *r)
@@ -1607,6 +1714,219 @@ static esp_err_t local_only(httpd_handle_t server, int fd)
     return local_client(fd, true) ? ESP_OK : ESP_FAIL;
 }
 
+static void *psram_alloc(size_t size)
+{
+    return heap_caps_malloc(size ? size : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static void load_static_asset(const char *fs_path, const char *content_type,
+                              bool head_only, local_resp_t *out)
+{
+    FILE *f = fopen(fs_path, "rb");
+    if (!f) {
+        local_resp_set_text(out, "404 Not Found", "text/plain; charset=utf-8",
+                            "Missing asset", true);
+        return;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Read failed", true);
+        return;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Read failed", true);
+        return;
+    }
+    local_resp_free(out);
+    if (head_only) {
+        fclose(f);
+        out->status_text = "200 OK";
+        out->content_type = content_type;
+        out->no_store = true;
+        out->frame_deny = true;
+        out->body_len = (size_t)sz;
+        return;
+    }
+    char *buf = psram_alloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Out of memory", true);
+        return;
+    }
+    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(buf);
+        local_resp_set_text(out, "500 Internal Server Error", "text/plain; charset=utf-8",
+                            "Read failed", true);
+        return;
+    }
+    out->status_text = "200 OK";
+    out->content_type = content_type;
+    out->no_store = true;
+    out->frame_deny = true;
+    out->body = buf;
+    out->body_len = got;
+    out->body_owned = true;
+}
+
+// Run LittleFS/NVS work on httpd's internal-RAM stack because proxy_srv workers use PSRAM stacks.
+typedef struct {
+    atomic_int refs;
+    SemaphoreHandle_t done;
+    local_portal_req_t req;
+    local_portal_route_t route;
+    char *req_body;
+    size_t req_body_len;
+    local_resp_t resp;
+} local_portal_job_t;
+
+static void release_local_portal_job(local_portal_job_t *job)
+{
+    if (atomic_fetch_sub(&job->refs, 1) == 1) {
+        free(job->req_body);
+        local_resp_free(&job->resp);
+        if (job->done) vSemaphoreDelete(job->done);
+        free(job);
+    }
+}
+
+static void local_portal_work(void *arg)
+{
+    local_portal_job_t *job = arg;
+    switch (job->route) {
+    case LOCAL_ROUTE_INDEX:
+        load_static_asset("/www/index.html", "text/html; charset=utf-8",
+                          job->req.head_only, &job->resp);
+        break;
+    case LOCAL_ROUTE_APP_JS:
+        load_static_asset("/www/app.js", "application/javascript; charset=utf-8",
+                          job->req.head_only, &job->resp);
+        break;
+    case LOCAL_ROUTE_STATUS:
+        build_status_resp(job->req.uri, "200 OK", &job->resp);
+        break;
+    case LOCAL_ROUTE_EGRESS_PROBE:
+        build_egress_probe_resp(&job->resp);
+        break;
+    case LOCAL_ROUTE_POST_API:
+        handle_post_resp(job->req.path, job->req.content_type,
+                         job->req_body, job->req_body_len, &job->resp);
+        break;
+    default:
+        local_resp_set_text(&job->resp, "404 Not Found", "text/plain; charset=utf-8",
+                            "Not found", true);
+        break;
+    }
+    xSemaphoreGive(job->done);
+    release_local_portal_job(job);
+}
+
+static const char *local_portal_err_status(int code)
+{
+    switch (code) {
+    case 413: return "413 Payload Too Large";
+    case 414: return "414 URI Too Long";
+    case 431: return "431 Request Header Fields Too Large";
+    case 500: return "500 Internal Server Error";
+    default:  return "400 Bad Request";
+    }
+}
+
+void config_serve_local_portal(int fd, const uint8_t *first_line, size_t first_line_len)
+{
+    local_portal_req_t req;
+    char *body = NULL;
+    size_t body_len = 0;
+    int rc = local_portal_read_request(fd, first_line, first_line_len,
+                                       &req, &body, &body_len, psram_alloc);
+    if (rc < 0) {
+        free(body);
+        return;
+    }
+    if (rc > 0) {
+        free(body);
+        const char *st = local_portal_err_status(rc);
+        local_portal_write_response(fd, st, "text/plain; charset=utf-8",
+                                    st, strlen(st), true, false, false);
+        return;
+    }
+    local_portal_route_t route = local_portal_match_route(req.method, req.path);
+    if (route == LOCAL_ROUTE_NOT_FOUND) {
+        free(body);
+        static const char msg[] = "Not found";
+        local_portal_write_response(fd, "404 Not Found", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    if (route == LOCAL_ROUTE_METHOD_NOT_ALLOWED) {
+        free(body);
+        static const char msg[] = "Method not allowed";
+        local_portal_write_response(fd, "405 Method Not Allowed", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    if (!web_server || !local_portal_lock) {
+        free(body);
+        static const char msg[] = "Portal unavailable";
+        local_portal_write_response(fd, "503 Service Unavailable", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    local_portal_job_t *job = calloc(1, sizeof *job);
+    if (!job) {
+        free(body);
+        static const char msg[] = "Out of memory";
+        local_portal_write_response(fd, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    job->done = xSemaphoreCreateBinary();
+    if (!job->done) {
+        free(body);
+        free(job);
+        static const char msg[] = "Out of memory";
+        local_portal_write_response(fd, "500 Internal Server Error", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    atomic_init(&job->refs, 2);
+    job->req = req;
+    job->route = route;
+    job->req_body = body;
+    job->req_body_len = body_len;
+
+    xSemaphoreTake(local_portal_lock, portMAX_DELAY);
+    esp_err_t qrc = httpd_queue_work(web_server, local_portal_work, job);
+    xSemaphoreGive(local_portal_lock);
+    if (qrc != ESP_OK) {
+        release_local_portal_job(job);
+        release_local_portal_job(job);
+        static const char msg[] = "Portal busy";
+        local_portal_write_response(fd, "503 Service Unavailable", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+        return;
+    }
+    if (xSemaphoreTake(job->done, pdMS_TO_TICKS(15000)) == pdTRUE) {
+        local_portal_write_response(fd,
+                                    job->resp.status_text ? job->resp.status_text : "500 Internal Server Error",
+                                    job->resp.content_type,
+                                    job->resp.body, job->resp.body_len,
+                                    job->resp.no_store, job->resp.frame_deny,
+                                    req.head_only);
+    } else {
+        static const char msg[] = "Portal timeout";
+        local_portal_write_response(fd, "504 Gateway Timeout", "text/plain; charset=utf-8",
+                                    msg, sizeof msg - 1, true, false, req.head_only);
+    }
+    release_local_portal_job(job);
+}
+
 static esp_err_t start_http(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -1637,6 +1957,7 @@ static esp_err_t start_http(void)
     ESP_RETURN_ON_ERROR(httpd_start(&server, &cfg), TAG, "web");
     for (int i = 0; i < cfg.max_uri_handlers; ++i)
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &routes[i]), TAG, "route");
+    web_server = server;
     return ESP_OK;
 }
 
@@ -1707,10 +2028,11 @@ esp_err_t config_web_start(node_list_t *out_nodes)
     lock = xSemaphoreCreateMutex();
     changes = xSemaphoreCreateMutex();
     wifi_lock = xSemaphoreCreateMutex();
+    local_portal_lock = xSemaphoreCreateMutex();
     wifi_bits = xEventGroupCreate();
     rules_text = heap_caps_calloc(1, RULES_TEXT_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     rules = heap_caps_calloc(1, sizeof *rules, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!lock || !changes || !wifi_lock || !wifi_bits || !rules_text || !rules) return ESP_ERR_NO_MEM;
+    if (!lock || !changes || !wifi_lock || !local_portal_lock || !wifi_bits || !rules_text || !rules) return ESP_ERR_NO_MEM;
     const async_ops_hooks_t hooks = {
         .lock = ops_lock,
         .unlock = ops_unlock,

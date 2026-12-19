@@ -1,5 +1,7 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "subparse.h"
 #include "routing.h"
 #include "geoip.h"
@@ -8,6 +10,7 @@
 
 esp_err_t config_web_start(node_list_t *out_nodes);
 bool config_proxy_client(int fd);
+void config_serve_local_portal(int fd, const uint8_t *first_line, size_t first_line_len);
 bool config_current_node(node_t *out, bool *via_wifi);
 const rule_list_t *config_rules(SemaphoreHandle_t *guard);
 const geoip_db_t *config_geoip(void);

@@ -8,10 +8,12 @@
 #include "filter.h"
 #include "geoip_ctl.h"
 #include "async_ops.h"
+#include "local_portal.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1002,6 +1004,270 @@ static void boot_egress_dead_usb_link_cannot_pass_and_falls_to_wifi(void)
     TEST_ASSERT_EQUAL_INT64(0, d3.next_retry_ms);
 }
 
+static void local_portal_request_line_normalizes_absolute_and_origin(void)
+{
+    local_portal_req_t req;
+
+    const char *l1 = "GET http://192.168.88.1/ HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l1, strlen(l1), &req));
+    TEST_ASSERT_EQUAL_STRING("GET", req.method);
+    TEST_ASSERT_EQUAL_STRING("/", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/", req.path);
+    TEST_ASSERT_FALSE(req.head_only);
+
+    const char *l2 = "GET http://192.168.88.1 HTTP/1.1";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l2, strlen(l2), &req));
+    TEST_ASSERT_EQUAL_STRING("/", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/", req.path);
+
+    const char *l3 = "GET http://192.168.88.1:80/api/nodes?type=ss&audit=1 HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l3, strlen(l3), &req));
+    TEST_ASSERT_EQUAL_STRING("/api/nodes?type=ss&audit=1", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/api/nodes", req.path);
+
+    const char *l4 = "GET http://192.168.88.1?lang=en HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l4, strlen(l4), &req));
+    TEST_ASSERT_EQUAL_STRING("/?lang=en", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/", req.path);
+
+    const char *l5 = "HEAD HTTP://192.168.88.1/app.js#top HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l5, strlen(l5), &req));
+    TEST_ASSERT_EQUAL_STRING("HEAD", req.method);
+    TEST_ASSERT_EQUAL_STRING("/app.js", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/app.js", req.path);
+    TEST_ASSERT_TRUE(req.head_only);
+
+    const char *l6 = "GET /api/status?audit=1 HTTP/1.0\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_request_line(l6, strlen(l6), &req));
+    TEST_ASSERT_EQUAL_STRING("/api/status?audit=1", req.uri);
+    TEST_ASSERT_EQUAL_STRING("/api/status", req.path);
+
+    const char *bad1 = "GET https://192.168.88.1/ HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_request_line(bad1, strlen(bad1), &req));
+    const char *bad2 = "GET http:/// HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_request_line(bad2, strlen(bad2), &req));
+    const char *bad3 = "GET http://192.168.88.1/ HTTP/2.0\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_request_line(bad3, strlen(bad3), &req));
+    const char bad_nul[] = "GET /a\0b HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_request_line(bad_nul, sizeof bad_nul - 1, &req));
+
+    char long_line[LOCAL_PORTAL_MAX_URI + 64];
+    memcpy(long_line, "GET /", 5);
+    memset(long_line + 5, 'a', LOCAL_PORTAL_MAX_URI);
+    memcpy(long_line + 5 + LOCAL_PORTAL_MAX_URI, " HTTP/1.1\r\n", 11);
+    TEST_ASSERT_EQUAL(414, local_portal_parse_request_line(long_line, 5 + LOCAL_PORTAL_MAX_URI + 11, &req));
+}
+
+static void local_portal_headers_parse_and_reject(void)
+{
+    local_portal_req_t req;
+    memset(&req, 0, sizeof req);
+    const char *ok = "Host: 192.168.88.1\r\ncontent-type: application/json \r\nContent-Length: 15\r\nExpect: 100-Continue\r\n";
+    TEST_ASSERT_EQUAL(0, local_portal_parse_headers(ok, strlen(ok), &req));
+    TEST_ASSERT_EQUAL_STRING("application/json", req.content_type);
+    TEST_ASSERT_TRUE(req.has_content_length);
+    TEST_ASSERT_EQUAL_UINT(15, req.content_length);
+    TEST_ASSERT_TRUE(req.expect_continue);
+
+    memset(&req, 0, sizeof req);
+    const char *te = "Transfer-Encoding: chunked\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_headers(te, strlen(te), &req));
+
+    memset(&req, 0, sizeof req);
+    const char *dup = "Content-Length: 5\r\nContent-Length: 6\r\n";
+    TEST_ASSERT_EQUAL(400, local_portal_parse_headers(dup, strlen(dup), &req));
+
+    memset(&req, 0, sizeof req);
+    const char *big = "Content-Length: 36865\r\n";
+    TEST_ASSERT_EQUAL(413, local_portal_parse_headers(big, strlen(big), &req));
+}
+
+static void local_portal_route_matching(void)
+{
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_INDEX, local_portal_match_route("GET", "/"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_INDEX, local_portal_match_route("HEAD", "/"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_APP_JS, local_portal_match_route("GET", "/app.js"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_APP_JS, local_portal_match_route("HEAD", "/app.js"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_STATUS, local_portal_match_route("GET", "/api/nodes"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_STATUS, local_portal_match_route("HEAD", "/api/nodes"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_STATUS, local_portal_match_route("GET", "/api/status"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_STATUS, local_portal_match_route("HEAD", "/api/status"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_EGRESS_PROBE, local_portal_match_route("GET", "/api/egress/probe"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_METHOD_NOT_ALLOWED, local_portal_match_route("HEAD", "/api/egress/probe"));
+
+    static const char *const post_routes[] = {
+        "/save", "/api/test", "/api/select", "/api/egress", "/api/gproxy",
+        "/api/ap", "/api/geoip", "/api/sta", "/api/sta_disc", "/api/wifi_del",
+    };
+    for (size_t i = 0; i < sizeof post_routes / sizeof post_routes[0]; i++) {
+        TEST_ASSERT_EQUAL(LOCAL_ROUTE_POST_API, local_portal_match_route("POST", post_routes[i]));
+    }
+
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_NOT_FOUND, local_portal_match_route("GET", "/favicon.ico"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_NOT_FOUND, local_portal_match_route("GET", "/unknown"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_METHOD_NOT_ALLOWED, local_portal_match_route("DELETE", "/"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_METHOD_NOT_ALLOWED, local_portal_match_route("GET", "/api/egress"));
+    TEST_ASSERT_EQUAL(LOCAL_ROUTE_METHOD_NOT_ALLOWED, local_portal_match_route("POST", "/"));
+}
+
+typedef struct {
+    int fd;
+    const char *body;
+    bool got_continue;
+    char reply[64];
+    ssize_t reply_len;
+} continue_client_t;
+
+static void *continue_client_thread(void *arg)
+{
+    continue_client_t *c = arg;
+    const char *expected = "HTTP/1.1 100 Continue\r\n\r\n";
+    size_t need = strlen(expected);
+    size_t got = 0;
+    while (got < need) {
+        ssize_t n = recv(c->fd, c->reply + got, need - got, 0);
+        if (n <= 0) return NULL;
+        got += (size_t)n;
+    }
+    c->reply[got] = '\0';
+    c->reply_len = (ssize_t)got;
+    c->got_continue = strcmp(c->reply, expected) == 0;
+    if (c->got_continue && c->body) {
+        size_t blen = strlen(c->body);
+        (void)write(c->fd, c->body, blen);
+    }
+    shutdown(c->fd, SHUT_WR);
+    return NULL;
+}
+
+static void local_portal_socket_read_plain_empty_headers_and_post_pipelined(void)
+{
+    int sp[2];
+    local_portal_req_t req;
+    char *body = NULL;
+    size_t body_len = 0;
+
+    /* (a) pre-parsed first_line + empty header terminator "\r\n" */
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    const char *fl_a = "GET http://192.168.88.1/ HTTP/1.1\r\n";
+    TEST_ASSERT_EQUAL(2, write(sp[0], "\r\n", 2));
+    shutdown(sp[0], SHUT_WR);
+    TEST_ASSERT_EQUAL(0, local_portal_read_request(sp[1], (const uint8_t *)fl_a, strlen(fl_a),
+                                                   &req, &body, &body_len, NULL));
+    TEST_ASSERT_EQUAL_STRING("GET", req.method);
+    TEST_ASSERT_EQUAL_STRING("/", req.uri);
+    TEST_ASSERT_NULL(body);
+    TEST_ASSERT_EQUAL_UINT(0, body_len);
+    close(sp[0]);
+    close(sp[1]);
+
+    /* (b) pre-parsed POST first_line + headers + pipelined JSON body in one write */
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    const char *fl_b = "POST http://192.168.88.1/api/gproxy HTTP/1.1\r\n";
+    const char *payload_b = "Host: 192.168.88.1\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"gproxy\":true}";
+    TEST_ASSERT_EQUAL((ssize_t)strlen(payload_b), write(sp[0], payload_b, strlen(payload_b)));
+    shutdown(sp[0], SHUT_WR);
+    TEST_ASSERT_EQUAL(0, local_portal_read_request(sp[1], (const uint8_t *)fl_b, strlen(fl_b),
+                                                   &req, &body, &body_len, NULL));
+    TEST_ASSERT_EQUAL_STRING("POST", req.method);
+    TEST_ASSERT_EQUAL_STRING("/api/gproxy", req.path);
+    TEST_ASSERT_EQUAL_STRING("application/json", req.content_type);
+    TEST_ASSERT_EQUAL_UINT(15, body_len);
+    TEST_ASSERT_NOT_NULL(body);
+    TEST_ASSERT_EQUAL_STRING("{\"gproxy\":true}", body);
+    free(body);
+    body = NULL;
+    close(sp[0]);
+    close(sp[1]);
+
+    /* (c) first_line == NULL (SOCKS5 / CONNECT style) */
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    const char *raw_c = "GET / HTTP/1.1\r\nHost: 192.168.88.1\r\n\r\n";
+    TEST_ASSERT_EQUAL((ssize_t)strlen(raw_c), write(sp[0], raw_c, strlen(raw_c)));
+    shutdown(sp[0], SHUT_WR);
+    TEST_ASSERT_EQUAL(0, local_portal_read_request(sp[1], NULL, 0,
+                                                   &req, &body, &body_len, NULL));
+    TEST_ASSERT_EQUAL_STRING("GET", req.method);
+    TEST_ASSERT_EQUAL_STRING("/", req.uri);
+    TEST_ASSERT_NULL(body);
+    close(sp[0]);
+    close(sp[1]);
+
+    /* (d) Expect: 100-continue emits 100 Continue before client sends body */
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    const char *hdr_d = "POST /api/gproxy HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 16\r\nExpect: 100-continue\r\n\r\n";
+    const char *body_d = "{\"gproxy\":false}";
+    continue_client_t cc = {.fd = sp[0], .body = body_d};
+    pthread_t th;
+    TEST_ASSERT_EQUAL((ssize_t)strlen(hdr_d), write(sp[0], hdr_d, strlen(hdr_d)));
+    TEST_ASSERT_EQUAL(0, pthread_create(&th, NULL, continue_client_thread, &cc));
+    TEST_ASSERT_EQUAL(0, local_portal_read_request(sp[1], NULL, 0,
+                                                   &req, &body, &body_len, NULL));
+    pthread_join(th, NULL);
+    TEST_ASSERT_TRUE(cc.got_continue);
+    TEST_ASSERT_EQUAL_STRING("HTTP/1.1 100 Continue\r\n\r\n", cc.reply);
+    TEST_ASSERT_EQUAL_UINT(16, body_len);
+    TEST_ASSERT_EQUAL_STRING("{\"gproxy\":false}", body);
+    free(body);
+    body = NULL;
+    close(sp[0]);
+    close(sp[1]);
+
+    /* (e) oversized Content-Length returns 413 */
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    const char *raw_e = "POST /save HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 40000\r\n\r\n";
+    TEST_ASSERT_EQUAL((ssize_t)strlen(raw_e), write(sp[0], raw_e, strlen(raw_e)));
+    shutdown(sp[0], SHUT_WR);
+    TEST_ASSERT_EQUAL(413, local_portal_read_request(sp[1], NULL, 0,
+                                                     &req, &body, &body_len, NULL));
+    TEST_ASSERT_NULL(body);
+    close(sp[0]);
+    close(sp[1]);
+}
+
+static void local_portal_response_write_get_and_head(void)
+{
+    int sp[2];
+    const char *payload = "<h1>portal</h1>";
+    const char *expected_get =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: 15\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Connection: close\r\n\r\n"
+        "<h1>portal</h1>";
+
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    TEST_ASSERT_EQUAL(0, local_portal_write_response(sp[1], "200 OK", "text/html; charset=utf-8",
+                                                     payload, strlen(payload), true, true, false));
+    shutdown(sp[1], SHUT_WR);
+    char buf[512] = {0};
+    ssize_t n = read(sp[0], buf, sizeof buf - 1);
+    TEST_ASSERT_EQUAL((ssize_t)strlen(expected_get), n);
+    TEST_ASSERT_EQUAL_STRING(expected_get, buf);
+    close(sp[0]);
+    close(sp[1]);
+
+    const char *expected_head =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: 15\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Connection: close\r\n\r\n";
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    TEST_ASSERT_EQUAL(0, local_portal_write_response(sp[1], "200 OK", "text/html; charset=utf-8",
+                                                     NULL, strlen(payload), true, true, true));
+    shutdown(sp[1], SHUT_WR);
+    memset(buf, 0, sizeof buf);
+    n = read(sp[0], buf, sizeof buf - 1);
+    TEST_ASSERT_EQUAL((ssize_t)strlen(expected_head), n);
+    TEST_ASSERT_EQUAL_STRING(expected_head, buf);
+    close(sp[0]);
+    close(sp[1]);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1037,5 +1303,10 @@ int main(void)
     RUN_TEST(boot_egress_first_fail_then_retry_ok_selects_host);
     RUN_TEST(boot_egress_double_fail_selects_wifi);
     RUN_TEST(boot_egress_dead_usb_link_cannot_pass_and_falls_to_wifi);
+    RUN_TEST(local_portal_request_line_normalizes_absolute_and_origin);
+    RUN_TEST(local_portal_headers_parse_and_reject);
+    RUN_TEST(local_portal_route_matching);
+    RUN_TEST(local_portal_socket_read_plain_empty_headers_and_post_pipelined);
+    RUN_TEST(local_portal_response_write_get_and_head);
     return UNITY_END();
 }
