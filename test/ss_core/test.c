@@ -208,6 +208,95 @@ static void egress_manual_change_discards_old_results(void)
     TEST_ASSERT_TRUE(egress_due(s, 70000000));
 }
 
+static void egress_rtt_tolerance_and_sampling(void)
+{
+    egress_state_t s = {0};
+    TEST_ASSERT_TRUE(egress_sample_due(s, 0));
+    s = egress_sample(s, 0, 59, 10, true, 0);
+    TEST_ASSERT_EQUAL_STRING("tolerance", s.reason);
+    TEST_ASSERT_FALSE(egress_sample_due(s, 59999999));
+    TEST_ASSERT_EQUAL(0, s.switches);
+    s = egress_sample(s, 0, 60, 10, true, 60000000);
+    TEST_ASSERT_EQUAL_STRING("sta_faster", s.reason);
+    TEST_ASSERT_EQUAL(STA_ONLY, egress_path(s, false, false, true));
+    TEST_ASSERT_EQUAL(1, s.switches);
+    s = egress_sample(s, 1, 10, 59, true, s.probe_at);
+    TEST_ASSERT_FALSE(s.confirming);
+    TEST_ASSERT_EQUAL_STRING("tolerance", s.reason);
+    TEST_ASSERT_EQUAL(1, s.switches);
+    s = egress_sample(s, 1, 10, 60, true, s.probe_at);
+    TEST_ASSERT_TRUE(s.confirming);
+    TEST_ASSERT_EQUAL(1, s.switches);
+    s = egress_sample(s, 1, 10, 60, true, s.probe_at);
+    TEST_ASSERT_EQUAL_STRING("host_faster", s.reason);
+    TEST_ASSERT_EQUAL(10, s.host_ms);
+    TEST_ASSERT_EQUAL(60, s.sta_ms);
+    TEST_ASSERT_EQUAL(2, s.switches);
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+}
+
+static void egress_probe_failures_and_recovery(void)
+{
+    egress_state_t s = egress_sample((egress_state_t){0}, 0, -1, 1, false, 0);
+    TEST_ASSERT_FALSE(s.probe_at);
+    s = egress_sample(s, 0, 120, -1, true, s.sample_at);
+    TEST_ASSERT_FALSE(s.probe_at);
+    s = egress_sample(s, 0, -1, -1, false, s.sample_at);
+    TEST_ASSERT_FALSE(s.switches);
+    s = egress_fallback(s, 0, true, s.sample_at);
+    TEST_ASSERT_EQUAL_STRING("dial_fallback", s.reason);
+    s = egress_sample(s, 1, 100, 10, true, s.probe_at);
+    TEST_ASSERT_FALSE(s.confirming);
+    s = egress_sample(s, 1, 12, 10, true, s.probe_at);
+    TEST_ASSERT_TRUE(s.confirming);
+    s = egress_sample(s, 1, 12, 10, false, s.probe_at);
+    TEST_ASSERT_FALSE(s.confirming);
+    TEST_ASSERT_EQUAL_STRING("node_unreachable", s.reason);
+    s = egress_sample(s, 1, 12, 10, true, s.probe_at);
+    TEST_ASSERT_TRUE(s.confirming);
+    s = egress_sample(s, 1, 12, 10, true, s.probe_at);
+    TEST_ASSERT_EQUAL_STRING("host_recovered", s.reason);
+    TEST_ASSERT_EQUAL(2, s.switches);
+}
+
+static void egress_rtt_sta_failure(void)
+{
+    egress_state_t s = egress_sample((egress_state_t){0}, 0, 90, 10, true, 0);
+    s = egress_sample(s, 1, -1, -1, false, s.probe_at);
+    TEST_ASSERT_FALSE(s.confirming);
+    s = egress_sample(s, 1, 90, -1, true, s.probe_at);
+    TEST_ASSERT_TRUE(s.confirming);
+    s = egress_sample(s, 1, 90, 10, true, s.probe_at);
+    TEST_ASSERT_FALSE(s.confirming);
+    TEST_ASSERT_EQUAL(1, s.switches);
+    s = egress_sample(s, 1, 90, -1, true, s.probe_at);
+    s = egress_sample(s, 1, 90, -1, true, s.probe_at);
+    TEST_ASSERT_EQUAL(2, s.switches);
+    TEST_ASSERT_FALSE(s.probe_at);
+}
+
+static void egress_interrupt_only_on_switch(void)
+{
+    egress_state_t s = egress_fallback((egress_state_t){0}, 0, false, 0);
+    TEST_ASSERT_FALSE(egress_interrupt(0, s.switches, false));
+    s = egress_fallback(s, 0, true, 10);
+    TEST_ASSERT_TRUE(egress_interrupt(0, s.switches, false));
+    TEST_ASSERT_FALSE(egress_interrupt(0, s.switches, true));
+    s = egress_fallback(s, 0, true, 20);
+    TEST_ASSERT_FALSE(egress_interrupt(1, s.switches, false));
+    s = egress_mode_changed(s, true); // auto STA -> pinned STA
+    TEST_ASSERT_FALSE(egress_interrupt(1, s.switches, false));
+    TEST_ASSERT_EQUAL(2, s.generation);
+    s = egress_sample(s, 1, 100, 1, true, 70000000);
+    TEST_ASSERT_EQUAL(-1, s.host_ms);
+    TEST_ASSERT_EQUAL(-1, s.sta_ms);
+    TEST_ASSERT_FALSE(s.probe_at);
+    s = egress_mode_changed(s, false);
+    TEST_ASSERT_TRUE(egress_interrupt(1, s.switches, false));
+    s = egress_mode_changed(s, true);
+    TEST_ASSERT_TRUE(egress_interrupt(2, s.switches, false));
+}
+
 static void egress_literal_probe_budget_split(void)
 {
     TEST_ASSERT_EQUAL(1500, egress_probe_primary_ms(3000));
@@ -232,6 +321,10 @@ int main(void)
     RUN_TEST(egress_recovery_requires_consecutive_probes);
     RUN_TEST(egress_manual_change_discards_old_results);
     RUN_TEST(egress_literal_probe_budget_split);
+    RUN_TEST(egress_rtt_tolerance_and_sampling);
+    RUN_TEST(egress_probe_failures_and_recovery);
+    RUN_TEST(egress_rtt_sta_failure);
+    RUN_TEST(egress_interrupt_only_on_switch);
     RUN_TEST(sta_resolver);
     RUN_TEST(sta_ntp_reply_parser);
     RUN_TEST(header_then_payload);

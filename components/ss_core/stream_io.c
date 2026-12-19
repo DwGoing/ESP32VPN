@@ -20,6 +20,7 @@
 #include "lwip/tcpip.h"
 #include <fcntl.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -29,8 +30,20 @@ static uint32_t sta_lookup(esp_netif_t *sta, const char *host);
 static _Thread_local int64_t deadline;
 static _Thread_local egress_path_t path;
 static _Thread_local uint32_t generation;
+
+// One entry per worker. The list lock serializes shutdown with detach so
+// neither descriptor can be reused until shutdown returns. Only owners close.
+typedef struct relay {
+    struct relay *next;
+    uint32_t switches;
+    bool usb_local, via_wifi, interrupted;
+    int client, upstream;
+} relay_t;
+static _Thread_local relay_t relay;
+static relay_t *relays;
+static pthread_mutex_t relay_lock = PTHREAD_MUTEX_INITIALIZER;
 static portMUX_TYPE egress_lock = portMUX_INITIALIZER_UNLOCKED;
-static egress_state_t egress;
+static egress_state_t egress = {.host_ms = -1, .sta_ms = -1};
 
 static egress_state_t snapshot(void)
 {
@@ -52,6 +65,8 @@ void stream_relay_begin(bool wifi, bool usb_local)
 {
     egress_state_t s = snapshot();
     generation = s.generation;
+    relay.switches = s.switches;
+    relay.usb_local = usb_local;
     path = egress_path(s, wifi, usb_local, !wifi && !usb_local && sta_ready());
 }
 
@@ -67,11 +82,67 @@ bool stream_prefer_wifi(bool wifi)
     return wifi || (snapshot().probe_at && sta_ready());
 }
 
-void stream_egress_reset(void)
+static void interrupt_if_stale(relay_t *r, uint32_t switches)
+{
+    if (r->interrupted || !egress_interrupt(r->switches, switches, r->usb_local)) return;
+    r->interrupted = true;
+    shutdown(r->client, SHUT_RDWR);
+    shutdown(r->upstream, SHUT_RDWR);
+    ESP_LOGI("proxy", "relay close on switch via=%s fd=%d", r->via_wifi ? "WIFI_STA" : "USB_NCM", r->client);
+}
+
+// Never call socket functions under the egress spinlock. Read the latest
+// switch count after taking relay_lock, even for a delayed notification.
+static void interrupt_relays(void)
+{
+    pthread_mutex_lock(&relay_lock);
+    uint32_t switches = snapshot().switches;
+    for (relay_t *r = relays; r; r = r->next) interrupt_if_stale(r, switches);
+    pthread_mutex_unlock(&relay_lock);
+}
+
+void stream_relay_attach(int client, int upstream, bool via_wifi)
+{
+    relay.client = client;
+    relay.upstream = upstream;
+    relay.via_wifi = via_wifi;
+    relay.interrupted = false;
+    pthread_mutex_lock(&relay_lock);
+    relay.next = relays;
+    relays = &relay;
+    // The route may have changed during the handshake.
+    interrupt_if_stale(&relay, snapshot().switches);
+    pthread_mutex_unlock(&relay_lock);
+}
+
+void stream_relay_detach(void)
+{
+    pthread_mutex_lock(&relay_lock);
+    relay_t **link = &relays;
+    while (*link && *link != &relay) link = &(*link)->next;
+    if (*link) *link = relay.next;
+    pthread_mutex_unlock(&relay_lock);
+}
+
+stream_egress_status_t stream_egress_status(bool wifi)
+{
+    egress_state_t s = snapshot();
+    bool down = !wifi && s.probe_at && !sta_ready();
+    return (stream_egress_status_t){
+        .host_ms = s.host_ms, .sta_ms = s.sta_ms,
+        .via_wifi = wifi || (s.probe_at && !down),
+        .reason = wifi ? "wifi_only" : down ? "sta_down" : s.reason ? s.reason : "host_first",
+    };
+}
+
+void stream_egress_reset(bool wifi)
 {
     portENTER_CRITICAL(&egress_lock);
-    egress = egress_reset(egress);
+    uint32_t before = egress.switches;
+    egress = egress_mode_changed(egress, wifi);
+    bool switched = before != egress.switches;
     portEXIT_CRITICAL(&egress_lock);
+    if (switched) interrupt_relays();
 }
 
 void stream_deadline(int64_t us) { deadline = us; }
@@ -258,11 +329,11 @@ bool stream_sta_sync_time(void)
     return false;
 }
 
-static int timed_dial_v4(uint32_t ip_net, uint16_t port)
+static int timed_dial_v4(esp_netif_t *sta, uint32_t ip_net, uint16_t port)
 {
     if (!ip_net || !port) return -1;
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = ip_net};
-    int fd = uplink_socket(NULL, SOCK_STREAM);
+    int fd = uplink_socket(sta, SOCK_STREAM);
     if (fd < 0) return -1;
     int err = 0;
     socklen_t size = sizeof err;
@@ -280,7 +351,7 @@ static int timed_dial_v4(uint32_t ip_net, uint16_t port)
 
 static int timed_dial(const char *host, uint16_t port)
 {
-    return timed_dial_v4(lookup(host), port);
+    return timed_dial_v4(NULL, lookup(host), port);
 }
 
 static int try_host(const char *host, uint16_t port)
@@ -291,40 +362,65 @@ static int try_host(const char *host, uint16_t port)
     return fd;
 }
 
-bool stream_probe_due(void)
+static int probe_ip(esp_netif_t *sta, const char *ip, uint16_t port, int timeout_ms)
 {
-    return egress_due(snapshot(), esp_timer_get_time());
-}
-
-// Dedicated probe task only. No application data or tunnel credentials.
-void stream_probe_host(const char *host, uint16_t port)
-{
-    egress_state_t s = snapshot();
-    if (!egress_due(s, esp_timer_get_time())) return;
-    int fd = try_host(host, port);
-    if (fd >= 0) close(fd);
-    int64_t now = esp_timer_get_time();
-    portENTER_CRITICAL(&egress_lock);
-    bool current = egress.generation == s.generation;
-    egress = egress_probed(egress, s.generation, fd >= 0, now);
-    portEXIT_CRITICAL(&egress_lock);
-    if (!current) return;
-    if (fd >= 0 && s.confirming) ESP_LOGI("egress", "host recovered via=USB_NCM");
-    else if (fd >= 0) ESP_LOGI("egress", "host probe OK, confirming");
+    if (!ip || !port || timeout_ms <= 0) return -1;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) != 1) return -1;
+    int64_t prev = deadline, start = esp_timer_get_time();
+    deadline = start + (int64_t)timeout_ms * 1000;
+    int fd = timed_dial_v4(sta, addr.s_addr, port);
+    int elapsed = (int)((esp_timer_get_time() - start) / 1000);
+    deadline = prev;
+    if (fd < 0) return -1;
+    close(fd);
+    return elapsed;
 }
 
 bool stream_probe_host_ip(const char *ip, uint16_t port, int timeout_ms)
 {
-    if (!ip || !port || timeout_ms <= 0) return false;
-    struct in_addr addr;
-    if (inet_pton(AF_INET, ip, &addr) != 1) return false;
-    int64_t prev = deadline;
-    deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
-    int fd = timed_dial_v4(addr.s_addr, port);
-    deadline = prev;
-    if (fd < 0) return false;
-    close(fd);
-    return true;
+    return probe_ip(NULL, ip, port, timeout_ms) >= 0;
+}
+
+bool stream_probe_due(uint32_t *token)
+{
+    egress_state_t s = snapshot();
+    *token = s.generation;
+    return egress_sample_due(s, esp_timer_get_time());
+}
+
+// Dedicated monitor only. Compare the same TCP endpoint without DNS. Retain
+// the selected-node reachability test as a separate recovery prerequisite.
+void stream_probe_paths(uint32_t token, const char *host, uint16_t port)
+{
+    egress_state_t s = snapshot();
+    if (s.generation != token || !egress_sample_due(s, esp_timer_get_time())) return;
+    // Don't spend the first minute with a missing STA sample during DHCP.
+    if (!s.probe_at && !s.sample_at && !sta_ready()) return;
+    int budget = egress_probe_primary_ms(HOST_PROBE_TIMEOUT_MS);
+    int host_ms = probe_ip(NULL, HOST_PROBE_PRIMARY_IP, HOST_PROBE_PORT, budget);
+    esp_netif_t *sta = sta_ready() ? esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") : NULL;
+    int sta_ms = sta ? probe_ip(sta, HOST_PROBE_PRIMARY_IP, HOST_PROBE_PORT, budget) : -1;
+    bool node_ok = host_ms >= 0;
+    if (s.probe_at && host && port) {
+        int fd = try_host(host, port);
+        node_ok = fd >= 0;
+        if (node_ok) close(fd);
+    }
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&egress_lock);
+    bool current = egress.generation == token;
+    egress = egress_sample(egress, token, host_ms, sta_ms, node_ok, now);
+    egress_state_t next = egress;
+    portEXIT_CRITICAL(&egress_lock);
+    if (!current) return;
+    ESP_LOGI("egress", "host_ms=%d sta_ms=%d reason=%s", host_ms, sta_ms, next.reason);
+    if (next.confirming) ESP_LOGI("egress", "host probe OK, confirming");
+    if (next.switches != s.switches) {
+        interrupt_relays();
+        if (next.probe_at) ESP_LOGI("egress", "RTT switch via=WIFI_STA");
+        else ESP_LOGI("egress", "host recovered via=USB_NCM");
+    }
 }
 
 bool stream_probe_host_uplink(int timeout_ms, int *rtt_ms)
@@ -408,9 +504,15 @@ int stream_dial(const char *host, uint16_t port)
             portENTER_CRITICAL(&egress_lock);
             bool current = egress.generation == generation;
             egress = egress_fallback(egress, generation, fd >= 0, now);
+            // The successful retry belongs to the new route, including
+            // concurrent retries that reached STA just after the latch.
+            if (fd >= 0 && egress.probe_at) relay.switches = egress.switches;
             portEXIT_CRITICAL(&egress_lock);
             if (fd < 0) ESP_LOGW("egress", "fallback STA connect failed");
-            else if (current) ESP_LOGI("egress", "host dial failed, fallback via=WIFI_STA");
+            else if (current) {
+                ESP_LOGI("egress", "host dial failed, fallback via=WIFI_STA");
+                interrupt_relays();
+            }
         }
         return fd;
     }
