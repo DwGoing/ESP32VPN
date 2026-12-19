@@ -12,6 +12,11 @@
 #include "tinyusb_cdc_acm.h"
 #include "tinyusb_console.h"
 #include "tinyusb_net.h"
+#include "esp_netif_net_stack.h"
+#include "dhcpserver/dhcpserver.h"
+#include "dhcpserver/dhcpserver_options.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/netif.h"
 #include <arpa/inet.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,9 +24,16 @@
 #ifndef CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
 #error "Enable CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF to isolate STA DHCP DNS"
 #endif
+#ifndef CONFIG_LWIP_DHCPS
+#error "Enable CONFIG_LWIP_DHCPS to serve DHCP on USB NCM"
+#endif
+#ifdef CONFIG_LWIP_DHCPS_ADD_DNS
+#error "Disable CONFIG_LWIP_DHCPS_ADD_DNS so USB DHCP offers omit DNS"
+#endif
 
 static const char *TAG = "usbncm";
 static esp_netif_t *usb;
+static dhcps_t *usb_dhcps;
 static atomic_bool download;
 
 bool usb_gadget_link(void)
@@ -102,12 +114,63 @@ static void link_task(void *arg)
     }
 }
 
+static void usb_dhcps_cb(void *arg, u8_t ip[4], u8_t mac[6])
+{
+    (void)arg;
+    ESP_LOGI(TAG, "dhcp lease %u.%u.%u.%u -> %02x:%02x:%02x:%02x:%02x:%02x",
+             ip[0], ip[1], ip[2], ip[3],
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// Run lwIP dhcps directly instead of setting ESP_NETIF_DHCP_SERVER on the NCM
+// netif: (1) esp_netif_set_dns_info() routes resolver writes to dhcps DNS when
+// ESP_NETIF_DHCP_SERVER is set, breaking the board's own DNS on boot and STA
+// reconnect; (2) esp_netif_dhcps_option() rejects single-IP pools (start >= end),
+// whereas dhcps_poll_set() permits pinning .2-.2.
+static esp_err_t start_usb_dhcps(void *ctx)
+{
+    if (usb_dhcps) return ESP_ERR_INVALID_STATE;
+    struct netif *netif = esp_netif_get_netif_impl(ctx);
+    if (!netif || !netif_is_up(netif)) return ESP_ERR_INVALID_STATE;
+    dhcps_t *dhcps = dhcps_new();
+    if (!dhcps) return ESP_ERR_NO_MEM;
+
+    dhcps_offer_t offer_off = 0;
+    ip4_addr_t mask;
+    IP4_ADDR(&mask, 255, 255, 255, 0);
+    dhcps_lease_t lease = {.enable = true};
+    IP4_ADDR(&lease.start_ip, 192, 168, 88, 2);
+    IP4_ADDR(&lease.end_ip, 192, 168, 88, 2);
+    ip4_addr_t server_ip = {.addr = inet_addr(USB_IP)};
+
+    err_t err = dhcps_set_option_info(dhcps, ROUTER_SOLICITATION_ADDRESS,
+                                      &offer_off, sizeof(offer_off));
+    if (err == ERR_OK)
+        err = dhcps_set_option_info(dhcps, DOMAIN_NAME_SERVER,
+                                    &offer_off, sizeof(offer_off));
+    if (err == ERR_OK)
+        err = dhcps_set_option_info(dhcps, SUBNET_MASK, &mask, sizeof(mask));
+    if (err == ERR_OK)
+        err = dhcps_set_option_info(dhcps, REQUESTED_IP_ADDRESS,
+                                    &lease, sizeof(lease));
+    if (err == ERR_OK)
+        err = dhcps_set_new_lease_cb(dhcps, usb_dhcps_cb, NULL);
+    if (err == ERR_OK)
+        err = dhcps_start(dhcps, netif, server_ip);
+    if (err != ERR_OK) {
+        dhcps_delete(dhcps);
+        return ESP_FAIL;
+    }
+    usb_dhcps = dhcps;
+    return ESP_OK;
+}
+
 esp_err_t usb_gadget_start(esp_netif_t **out_netif)
 {
     if (!out_netif) return ESP_ERR_INVALID_ARG;
     if (usb) return ESP_ERR_INVALID_STATE;
     esp_netif_inherent_config_t eth = ESP_NETIF_INHERENT_DEFAULT_ETH();
-    // Neither side of the NCM link uses DHCP. The host forwards our IPv4 traffic.
+    // Static 192.168.88.1/24 on the board; lwIP dhcps offers 192.168.88.2 without router/DNS. The host forwards our IPv4 traffic.
     const esp_netif_ip_info_t ip = {
         .ip.addr = inet_addr(USB_IP),
         .gw.addr = inet_addr(USB_GATEWAY),
@@ -132,6 +195,10 @@ esp_err_t usb_gadget_start(esp_netif_t **out_netif)
     usb = esp_netif_new(&cfg);
     if (!usb) return ESP_ERR_NO_MEM;
     esp_netif_action_start(usb, NULL, 0, NULL);
+    esp_err_t dhcps_rc = esp_netif_tcpip_exec(start_usb_dhcps, usb);
+    if (dhcps_rc != ESP_OK) {
+        ESP_LOGW(TAG, "usb dhcps start failed: %s", esp_err_to_name(dhcps_rc));
+    }
     ESP_RETURN_ON_ERROR(esp_netif_set_default_netif(usb), TAG, "default NCM");
     esp_netif_dns_info_t dns = {.ip = ESP_IP4ADDR_INIT(1, 1, 1, 1)};
     ESP_RETURN_ON_ERROR(esp_netif_set_dns_info(usb, ESP_NETIF_DNS_MAIN, &dns), TAG, "DNS");

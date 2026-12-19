@@ -5,11 +5,11 @@
 | 接口 | IPv4 | 用途 |
 | --- | --- | --- |
 | 板子 NCM | 固定 `192.168.88.1/24`，网关 `192.168.88.2` | 网页、代理、订阅、节点测试、DIRECT 和默认隧道出口 |
-| 主机 USB | 固定 `192.168.88.2/24`，网关和 DNS 留空 | 转发板子流量到主机现有互联网出口，做 NAT |
+| 主机 USB | 默认由板子 DHCP 自动分配 `192.168.88.2/24`（offer 不带网关和 DNS），可手动静态回退 | 转发板子流量到主机现有互联网出口，做 NAT |
 | 板子 STA | 局域网 DHCP 分配 | 同网段设备访问网页和代理，可选隧道出口 |
 | 板子 AP | `192.168.4.1` | STA 不可用时的设置门户 |
 
-USB 两端均不用 DHCP。板子经 NCM 使用 `1.1.1.1` 和 `8.8.8.8` 解析域名，使用 `pool.ntp.org` 校时。主机应允许转发 DNS、NTP 和业务 TCP 流量。仅开启主机的应用代理不能为板子提供 NAT。网页和代理无登录认证，局域网内其他人也能改配置和使用节点，请只加入可信网络，勿将 80 或 1080 映射到公网。
+板子 NCM 接口固定 `192.168.88.1/24`，并运行 DHCP 服务器仅向主机分配 `192.168.88.2/24`（offer 不含网关和 DNS，不修改主机默认路由与 DNS）；手动静态地址仍受支持。板子经 NCM 使用 `1.1.1.1` 和 `8.8.8.8` 解析域名，使用 `pool.ntp.org` 校时。主机应允许转发 DNS、NTP 和业务 TCP 流量。仅开启主机的应用代理不能为板子提供 NAT。网页和代理无登录认证，局域网内其他人也能改配置和使用节点，请只加入可信网络，勿将 80 或 1080 映射到公网。
 
 ## 代理出口
 
@@ -26,9 +26,35 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"host"}'
 
 Wi-Fi 模式下，节点主机名由 STA 的 DHCP DNS 解析（IPv4 A 记录，UDP），节点套接字绑定 STA。订阅更新、独立节点测试、DIRECT 和 SNTP 仍用主机网络。冷启动时需要正确时间的协议仍依赖校时。通过 CDC 的 `PROXY ... via=... src=...` 核对板端源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
 
+## USB 链路 DHCP（默认）
+
+板子在 USB NCM 接口上运行 DHCP 服务器，地址池钉死为 `192.168.88.2`–`192.168.88.2`，offer 不带 router（网关）和 DNS，不会抢占主机默认路由或覆盖主机 DNS。NCM MAC 由板子稳定派生，同一主机拔插后会稳定重得 `192.168.88.2`。
+
+- **Windows**：插入后 Remote NDIS / USB NCM 适配器自动获取 `192.168.88.2/24`（`ipconfig` 确认无默认网关和 DNS），可直接打开 `http://192.168.88.1/`。
+- **macOS**：对应 `en*`（如 `Espressif Device`）自动获取 `192.168.88.2/24`（`ifconfig en*`、`ping -c 3 192.168.88.1`）。
+- **Linux**：对应 `usb0` / `enx*` 自动获取 `192.168.88.2/24`（`ip -br addr`、`ping -c 3 192.168.88.1`）。
+
+访问本地网页或使用板子自身 Wi-Fi 出口无需配置主机 NAT；若要让板子经主机网络出公网，仍需按下方对应系统开启 NAT 转发。手动静态 `192.168.88.2/24`（网关与 DNS 留空）保留在各系统小节作为回退（Fallback），手动配置优先于 DHCP offer。
+
+**Windows ICS 共存说明**：Windows [ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会把共享适配器强制设为 `192.168.137.1/24` 并运行自己的 DHCP，导致 `192.168.88.1` 不可达。建议关闭 ICS 并改用针对 `192.168.88.0/24` 的手动 NAT；若继续使用 ICS，则需接受 `192.168.137.x` 网段（与板子默认 `192.168.88.1` 静态地址不兼容）。
+
 ## macOS
 
-先用 `networksetup -listnetworkserviceorder` 查找 `en17` 对应的服务名。下面使用台架的 `Espressif Device`。接口编号和服务名都可能随机器变化。
+默认保持该网络服务为 DHCP 即可自动获得 `192.168.88.2/24`（先用 `networksetup -listnetworkserviceorder` 确认 `en*` 对应的服务名，如台架的 `Espressif Device`）：
+
+```sh
+service='Espressif Device'
+networksetup -getinfo "$service"
+ifconfig en17
+ping -c 3 192.168.88.1
+route -n get default
+```
+
+应看到地址 `192.168.88.2`、Router 为空，默认路由仍指向原有的互联网接口。
+
+### 手动静态回退（Fallback）
+
+若主机未自动获取地址，可手动指定静态地址（优先于 DHCP offer）：
 
 ```sh
 service='Espressif Device'
@@ -39,7 +65,11 @@ ping -c 3 192.168.88.1
 route -n get default
 ```
 
-应看到 Manual Configuration、Router 为空，默认路由仍指向原有的互联网接口。以下命令使用 macOS 默认的 `com.apple/*` NAT 挂载点。若检查失败，先向管理自定义 PF 规则的人确认挂载点。保留现有主规则、其他 anchor 和连接状态。
+应看到 Manual Configuration、Router 为空，默认路由仍指向原有的互联网接口。
+
+### 开启 NAT 转发
+
+以下命令使用 macOS 默认的 `com.apple/*` NAT 挂载点。若检查失败，先向管理自定义 PF 规则的人确认挂载点。保留现有主规则、其他 anchor 和连接状态。
 
 ```sh
 share_usb() {
@@ -70,14 +100,17 @@ sudo networksetup -setdhcp 'Espressif Device'
 
 ## Linux
 
-先用 `ip -br link` 确认 USB 接口名，按实际情况替换 `usb0`。在网络管理器中关闭该接口的 DHCP，给该接口保留唯一的手动 IPv4 地址。以下命令供临时台架使用，已有防火墙时请将相同范围的放行规则纳入现有策略。
+默认插入后 USB 接口（如 `usb0` / `enx*`）会经 DHCP 自动获得 `192.168.88.2/24`（无默认网关与 DNS）。先用 `ip -br link` 与 `ip -br addr` 确认接口名和地址，再测试 `ping -c 3 192.168.88.1`。
+
+若要让板子经主机网络出公网，按实际情况替换 `usb0` 并配置 NAT 转发；若网络管理器未自动获取地址，可在 **手动静态回退（Fallback）** 中关闭该接口的 DHCP 并执行 `ip addr replace` 行（手动地址优先于 DHCP offer）。以下命令供临时台架使用，已有防火墙时请将相同范围的放行规则纳入现有策略。
 
 ```sh
 usb=usb0
 wan=$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<NF;i++) if ($i=="dev") print $(i+1); exit}')
 ip -4 route get 1.1.1.1
 sudo ip link set "$usb" up
-sudo ip addr replace 192.168.88.2/24 dev "$usb"
+# 手动静态回退（Fallback）：仅在未通过 DHCP 自动获得 192.168.88.2/24 时取消注释
+# sudo ip addr replace 192.168.88.2/24 dev "$usb"
 sysctl net.ipv4.ip_forward
 sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -s 192.168.88.1/32 -o "$wan" -j MASQUERADE
@@ -86,11 +119,15 @@ sudo iptables -I FORWARD -i "$wan" -o "$usb" -d 192.168.88.1/32 -m conntrack --c
 ping -c 3 192.168.88.1
 ```
 
-撤销时对三条相同规则分别将 `-A` 或 `-I` 换为 `-D`，删除临时地址并按原值恢复转发。重复执行添加命令会产生重复规则。
+撤销时对三条相同规则分别将 `-A` 或 `-I` 换为 `-D`，如曾添加临时静态地址则一并删除，并按原值恢复转发。重复执行添加命令会产生重复规则。
 
 ## Windows
 
-在网络连接中找到 USB NCM 适配器，打开 IPv4 属性，手动填写 `192.168.88.2` 和 `255.255.255.0`，网关和 DNS 留空。可在互联网适配器的“共享”页选择 USB 适配器。[ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会管理私网地址与 NAT，可能重设 USB 网段。用 `ipconfig /all` 核对地址，再从板子刷新公网订阅。若 ICS 强制使用其他网段，需要改用能指定此私网的 NAT 方案。仅设置静态地址可访问本地网页，公网仍需转发。
+默认插入后，Remote NDIS / USB NCM 适配器会通过板子 DHCP 自动获取 `192.168.88.2` 和 `255.255.255.0`（无默认网关和 DNS），用 `ipconfig /all` 核对后即可直接打开 `http://192.168.88.1/`。
+
+**手动静态回退（Fallback）**：若适配器未自动获取地址，在网络连接中找到 USB NCM 适配器，打开 IPv4 属性，手动填写 `192.168.88.2` 和 `255.255.255.0`，网关和 DNS 留空（手动地址优先于 DHCP offer）。
+
+**NAT 与 ICS 共存说明**：仅获得地址可访问本地网页，板子经主机出公网仍需转发。[ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会把共享适配器强制设为 `192.168.137.1` 并运行自己的 DHCP，导致 `192.168.88.1` 不可达；若遇到此情况，请关闭 ICS 并改用针对 `192.168.88.0/24` 的手动 NAT，或接受 `192.168.137.x`（与板子默认 `192.168.88.1` 静态地址不兼容）。
 
 ## 使用与验证
 
