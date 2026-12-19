@@ -4,6 +4,7 @@
 #include "ingress.h"
 #include <arpa/inet.h>
 #include "persist.h"
+#include "boot_egress.h"
 #include "filter.h"
 #include "geoip_ctl.h"
 #include "async_ops.h"
@@ -930,6 +931,77 @@ static void ap_key_rotate_failure_marks_unpersisted_and_validates_format(void)
     TEST_ASSERT_TRUE(ap_key_valid("99999999"));
 }
 
+static void boot_egress_first_probe_ok_selects_host(void)
+{
+    boot_egress_decision_t empty = boot_egress_decide(NULL, 0, 1000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_PENDING, empty.action);
+    TEST_ASSERT_EQUAL_STRING("pending", boot_egress_action_str(empty.action));
+
+    const boot_egress_probe_t p[] = {{.usb_link = true, .host_ok = true}};
+    boot_egress_decision_t dec = boot_egress_decide(p, 1, 5000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_HOST, dec.action);
+    TEST_ASSERT_FALSE(dec.wifi_egress);
+    TEST_ASSERT_EQUAL_INT64(0, dec.next_retry_ms);
+    TEST_ASSERT_EQUAL_STRING("host", boot_egress_action_str(dec.action));
+}
+
+static void boot_egress_first_fail_then_retry_ok_selects_host(void)
+{
+    const boot_egress_probe_t p1[] = {{.usb_link = true, .host_ok = false}};
+    boot_egress_decision_t d1 = boot_egress_decide(p1, 1, 1234);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_RETRY, d1.action);
+    TEST_ASSERT_EQUAL_INT64(1234 + BOOT_EGRESS_RETRY_DELAY_MS, d1.next_retry_ms);
+    TEST_ASSERT_EQUAL_STRING("retrying", boot_egress_action_str(d1.action));
+
+    const boot_egress_probe_t p2[] = {
+        {.usb_link = true, .host_ok = false},
+        {.usb_link = true, .host_ok = true},
+    };
+    boot_egress_decision_t d2 = boot_egress_decide(p2, 2, 31234);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_HOST, d2.action);
+    TEST_ASSERT_FALSE(d2.wifi_egress);
+    TEST_ASSERT_EQUAL_INT64(0, d2.next_retry_ms);
+}
+
+static void boot_egress_double_fail_selects_wifi(void)
+{
+    const boot_egress_probe_t p[] = {
+        {.usb_link = true, .host_ok = false},
+        {.usb_link = true, .host_ok = false},
+    };
+    boot_egress_decision_t dec = boot_egress_decide(p, 2, 40000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_WIFI, dec.action);
+    TEST_ASSERT_TRUE(dec.wifi_egress);
+    TEST_ASSERT_EQUAL_INT64(0, dec.next_retry_ms);
+    TEST_ASSERT_EQUAL_STRING("wifi", boot_egress_action_str(dec.action));
+}
+
+static void boot_egress_dead_usb_link_cannot_pass_and_falls_to_wifi(void)
+{
+    const boot_egress_probe_t dead_once[] = {{.usb_link = false, .host_ok = true}};
+    boot_egress_decision_t d1 = boot_egress_decide(dead_once, 1, 2000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_RETRY, d1.action);
+    TEST_ASSERT_EQUAL_INT64(32000, d1.next_retry_ms);
+
+    const boot_egress_probe_t dead_twice[] = {
+        {.usb_link = false, .host_ok = true},
+        {.usb_link = false, .host_ok = true},
+    };
+    boot_egress_decision_t d2 = boot_egress_decide(dead_twice, 2, 32000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_WIFI, d2.action);
+    TEST_ASSERT_TRUE(d2.wifi_egress);
+    TEST_ASSERT_EQUAL_INT64(0, d2.next_retry_ms);
+
+    const boot_egress_probe_t recovered[] = {
+        {.usb_link = false, .host_ok = true},
+        {.usb_link = true, .host_ok = true},
+    };
+    boot_egress_decision_t d3 = boot_egress_decide(recovered, 2, 32000);
+    TEST_ASSERT_EQUAL(BOOT_EGRESS_HOST, d3.action);
+    TEST_ASSERT_FALSE(d3.wifi_egress);
+    TEST_ASSERT_EQUAL_INT64(0, d3.next_retry_ms);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -961,5 +1033,9 @@ int main(void)
     RUN_TEST(async_wifi_and_dl_run_concurrently);
     RUN_TEST(ap_key_rotate_overwrites_nvs_every_boot);
     RUN_TEST(ap_key_rotate_failure_marks_unpersisted_and_validates_format);
+    RUN_TEST(boot_egress_first_probe_ok_selects_host);
+    RUN_TEST(boot_egress_first_fail_then_retry_ok_selects_host);
+    RUN_TEST(boot_egress_double_fail_selects_wifi);
+    RUN_TEST(boot_egress_dead_usb_link_cannot_pass_and_falls_to_wifi);
     return UNITY_END();
 }

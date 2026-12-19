@@ -36,10 +36,16 @@ static const char *TAG = "usbncm";
 static esp_netif_t *usb;
 static dhcps_t *usb_dhcps;
 static atomic_bool download;
+static atomic_bool host_leased;
 
 bool usb_gadget_link(void)
 {
     return tud_mounted();
+}
+
+bool usb_gadget_host_leased(void)
+{
+    return atomic_load(&host_leased);
 }
 
 bool usb_gadget_ip(char *out, size_t size)
@@ -126,6 +132,7 @@ static void link_task(void *arg)
 static void usb_dhcps_cb(void *arg, u8_t ip[4], u8_t mac[6])
 {
     (void)arg;
+    atomic_store(&host_leased, true);
     ESP_LOGI(TAG, "dhcp lease %u.%u.%u.%u -> %02x:%02x:%02x:%02x:%02x:%02x",
              ip[0], ip[1], ip[2], ip[3],
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

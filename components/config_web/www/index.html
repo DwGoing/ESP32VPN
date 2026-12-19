@@ -368,6 +368,16 @@ html[data-theme="light"] .scrim{background:rgba(15,23,42,.32)}
 .modal .m-body{padding:0 var(--sp-5) var(--sp-5);color:var(--tx-2);font-size:13.5px}
 .modal .m-body .field{margin-top:var(--sp-3)}
 .modal .m-foot{display:flex;justify-content:flex-end;gap:var(--sp-2);padding:var(--sp-3) var(--sp-5) var(--sp-5)}
+.modal.modal-wide{width:min(520px,100%)}
+.probe-row{display:flex;align-items:center;gap:var(--sp-2);margin-top:var(--sp-3);padding:10px var(--sp-3);background:var(--bg-canvas);border:1px solid var(--bd-1);border-radius:var(--r-md)}
+.probe-row .p-lbl{font-size:12.5px;font-weight:600;color:var(--tx-2)}
+.probe-row .spacer{flex:1}
+.recipe-box{margin-top:var(--sp-3);padding:var(--sp-3);background:var(--bg-canvas);border:1px solid var(--bd-2);border-radius:var(--r-md);display:flex;flex-direction:column;gap:var(--sp-2)}
+.recipe-box .r-title{font-size:12px;font-weight:600;color:var(--tx-2)}
+.recipe-cmd{display:flex;align-items:center;gap:var(--sp-2);padding:8px 10px;background:var(--bg-elevated);border:1px solid var(--bd-1);border-radius:var(--r-sm)}
+.recipe-cmd code{flex:1;min-width:0;font-size:11.5px;color:var(--tx-1);word-break:break-all;user-select:all}
+.recipe-prereq{font-size:11.5px;color:var(--tx-3);line-height:1.5}
+.verify-row{margin-top:var(--sp-3);font-size:12.5px;color:var(--tx-2);display:flex;align-items:center;gap:var(--sp-2)}
 .drawer-root{position:fixed;inset:0;z-index:71;pointer-events:none}
 .drawer{pointer-events:auto;position:absolute;top:0;right:0;bottom:0;width:min(420px,100%);background:var(--bg-surface);border-left:1px solid var(--bd-2);box-shadow:var(--shadow-2);display:flex;flex-direction:column;animation:drawer-in .24s cubic-bezier(.2,.8,.2,1)}
 @keyframes drawer-in{from{transform:translateX(100%)}to{transform:none}}

@@ -11,8 +11,14 @@ void stream_relay_begin(bool wifi, bool usb_local);
 bool stream_relay_end(void);
 bool stream_prefer_wifi(bool wifi);
 void stream_egress_reset(void);
+#define HOST_PROBE_PRIMARY_IP "223.5.5.5"
+#define HOST_PROBE_BACKUP_IP  "1.1.1.1"
+#define HOST_PROBE_PORT       53
+#define HOST_PROBE_TIMEOUT_MS 3000
 bool stream_probe_due(void);
 void stream_probe_host(const char *host, uint16_t port);
+bool stream_probe_host_ip(const char *ip, uint16_t port, int timeout_ms);
+bool stream_probe_host_uplink(int timeout_ms, int *rtt_ms);
 bool stream_resolve_v4(const char *host, uint8_t out_ip[4], int timeout_ms);
 bool stream_sta_sync_time(void);
 #endif

@@ -258,11 +258,10 @@ bool stream_sta_sync_time(void)
     return false;
 }
 
-static int timed_dial(const char *host, uint16_t port)
+static int timed_dial_v4(uint32_t ip_net, uint16_t port)
 {
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
-    a.sin_addr.s_addr = lookup(host);
-    if (!a.sin_addr.s_addr) return -1;
+    if (!ip_net || !port) return -1;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = ip_net};
     int fd = uplink_socket(NULL, SOCK_STREAM);
     if (fd < 0) return -1;
     int err = 0;
@@ -277,6 +276,11 @@ static int timed_dial(const char *host, uint16_t port)
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return fd;
+}
+
+static int timed_dial(const char *host, uint16_t port)
+{
+    return timed_dial_v4(lookup(host), port);
 }
 
 static int try_host(const char *host, uint16_t port)
@@ -307,6 +311,39 @@ void stream_probe_host(const char *host, uint16_t port)
     if (!current) return;
     if (fd >= 0 && s.confirming) ESP_LOGI("egress", "host recovered via=USB_NCM");
     else if (fd >= 0) ESP_LOGI("egress", "host probe OK, confirming");
+}
+
+bool stream_probe_host_ip(const char *ip, uint16_t port, int timeout_ms)
+{
+    if (!ip || !port || timeout_ms <= 0) return false;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) != 1) return false;
+    int64_t prev = deadline;
+    deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    int fd = timed_dial_v4(addr.s_addr, port);
+    deadline = prev;
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
+
+bool stream_probe_host_uplink(int timeout_ms, int *rtt_ms)
+{
+    if (rtt_ms) *rtt_ms = 0;
+    if (timeout_ms <= 0) return false;
+    struct ifreq iface = {0};
+    if (!usb_gadget_uplink(&iface)) return false;
+    int64_t start = esp_timer_get_time();
+    int primary_ms = egress_probe_primary_ms(timeout_ms);
+    bool ok = stream_probe_host_ip(HOST_PROBE_PRIMARY_IP, HOST_PROBE_PORT, primary_ms);
+    if (!ok && usb_gadget_link()) {
+        int rem_ms = egress_probe_remaining_ms(start, esp_timer_get_time(), timeout_ms);
+        if (rem_ms > 0)
+            ok = stream_probe_host_ip(HOST_PROBE_BACKUP_IP, HOST_PROBE_PORT, rem_ms);
+    }
+    int64_t elapsed_ms = (esp_timer_get_time() - start) / 1000;
+    if (rtt_ms) *rtt_ms = elapsed_ms > 0 ? (int)elapsed_ms : 0;
+    return ok;
 }
 #else
 void stream_deadline(int64_t us) { (void)us; }

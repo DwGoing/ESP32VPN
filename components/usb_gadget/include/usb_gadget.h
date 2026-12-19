@@ -9,6 +9,7 @@
 
 esp_err_t usb_gadget_start(esp_netif_t **out_netif);
 bool usb_gadget_link(void);
+bool usb_gadget_host_leased(void);
 bool usb_gadget_ip(char *out, size_t size);
 
 // Fail closed for host-bound traffic when the host is absent.

@@ -208,6 +208,22 @@ static void egress_manual_change_discards_old_results(void)
     TEST_ASSERT_TRUE(egress_due(s, 70000000));
 }
 
+static void egress_literal_probe_budget_split(void)
+{
+    TEST_ASSERT_EQUAL(1500, egress_probe_primary_ms(3000));
+    TEST_ASSERT_EQUAL(1, egress_probe_primary_ms(1));
+    TEST_ASSERT_EQUAL(0, egress_probe_primary_ms(0));
+    TEST_ASSERT_EQUAL(0, egress_probe_primary_ms(-50));
+
+    TEST_ASSERT_EQUAL(2900, egress_probe_remaining_ms(1000000, 1100000, 3000));
+    TEST_ASSERT_EQUAL(1500, egress_probe_remaining_ms(1000000, 2500000, 3000));
+    TEST_ASSERT_EQUAL(0, egress_probe_remaining_ms(1000000, 4000000, 3000));
+    TEST_ASSERT_EQUAL(0, egress_probe_remaining_ms(1000000, 5000000, 3000));
+    TEST_ASSERT_EQUAL(3000, egress_probe_remaining_ms(2000000, 1000000, 3000));
+    TEST_ASSERT_EQUAL(0, egress_probe_remaining_ms(1000000, 1000000, 0));
+    TEST_ASSERT_EQUAL(0, egress_probe_remaining_ms(1000000, 1000000, -10));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -215,6 +231,7 @@ int main(void)
     RUN_TEST(egress_requires_working_sta);
     RUN_TEST(egress_recovery_requires_consecutive_probes);
     RUN_TEST(egress_manual_change_discards_old_results);
+    RUN_TEST(egress_literal_probe_budget_split);
     RUN_TEST(sta_resolver);
     RUN_TEST(sta_ntp_reply_parser);
     RUN_TEST(header_then_payload);
