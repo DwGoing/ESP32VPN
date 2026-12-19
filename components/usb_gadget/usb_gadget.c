@@ -1,6 +1,7 @@
 #include "usb_gadget.h"
 #include "usb_address.h"
 #include "tusb_conf.h"
+#include "usb_msos20.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
@@ -84,6 +85,8 @@ static void line_coding(int itf, cdcacm_event_t *event)
         atomic_store(&download, true);
 }
 
+static esp_err_t start_usb_dhcps(void *ctx);
+
 static void link_task(void *arg)
 {
     unsigned ticks = 0;
@@ -109,6 +112,12 @@ static void link_task(void *arg)
             esp_netif_get_ip_info(usb, &ip);
             ESP_LOGI(TAG, "static ip=" IPSTR " gw=" IPSTR " default=%d",
                      IP2STR(&ip.ip), IP2STR(&ip.gw), esp_netif_get_default_netif() == usb);
+            if (!usb_dhcps) {
+                // Boot-time start may race netif bring-up; retry on the 2 s log cadence until dhcps sticks.
+                esp_err_t rc = esp_netif_tcpip_exec(start_usb_dhcps, usb);
+                if (rc != ESP_OK)
+                    ESP_LOGW(TAG, "usb dhcps retry: %s", esp_err_to_name(rc));
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -129,7 +138,7 @@ static void usb_dhcps_cb(void *arg, u8_t ip[4], u8_t mac[6])
 // whereas dhcps_poll_set() permits pinning .2-.2.
 static esp_err_t start_usb_dhcps(void *ctx)
 {
-    if (usb_dhcps) return ESP_ERR_INVALID_STATE;
+    if (usb_dhcps) return ESP_OK;  // idempotent: link_task retries until this sticks
     struct netif *netif = esp_netif_get_netif_impl(ctx);
     if (!netif || !netif_is_up(netif)) return ESP_ERR_INVALID_STATE;
     dhcps_t *dhcps = dhcps_new();
@@ -162,7 +171,62 @@ static esp_err_t start_usb_dhcps(void *ctx)
         return ESP_FAIL;
     }
     usb_dhcps = dhcps;
+    ESP_LOGI(TAG, "usb dhcps serving 192.168.88.2/24");
     return ESP_OK;
+}
+
+// Supply a custom device descriptor (bcdUSB 0x0201 + distinct PID 0x4021) alongside BOS
+// and MS OS 2.0 callbacks so Windows 10 (1903+)/11 auto-bind inbox UsbNcm.sys (WINNCM)
+// while macOS (AppleUSBNCM) and Linux (cdc_ncm) bind standard CDC-NCM natively.
+// Config and string descriptors stay on esp_tinyusb's built-in CDC+NCM defaults.
+static const tusb_desc_device_t usb_desc_device = {
+    .bLength            = sizeof(tusb_desc_device_t),
+    .bDescriptorType    = TUSB_DESC_DEVICE,
+    .bcdUSB             = USB_DESC_BCD_USB_BOS,
+    .bDeviceClass       = TUSB_CLASS_MISC,
+    .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol    = MISC_PROTOCOL_IAD,
+    .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
+#if CONFIG_TINYUSB_DESC_USE_ESPRESSIF_VID
+    .idVendor           = TINYUSB_ESPRESSIF_VID,
+#else
+    .idVendor           = CONFIG_TINYUSB_DESC_CUSTOM_VID,
+#endif
+    .idProduct          = USB_DESC_PID_CDC_NCM,
+    .bcdDevice          = CONFIG_TINYUSB_DESC_BCD_DEVICE,
+    .iManufacturer      = 0x01,
+    .iProduct           = 0x02,
+    .iSerialNumber      = 0x03,
+    .bNumConfigurations = 0x01,
+};
+
+static const uint8_t usb_desc_bos[] = { USB_DESC_BOS_INIT };
+static const uint8_t usb_desc_ms_os_20[] = { USB_DESC_MS_OS_20_INIT(USB_MS_OS_20_NCM_FIRST_ITF) };
+
+_Static_assert(sizeof(usb_desc_bos) == USB_BOS_TOTAL_LEN, "BOS descriptor length mismatch");
+_Static_assert(USB_BOS_TOTAL_LEN == TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN,
+               "BOS descriptor must match TinyUSB MS OS 2.0 macro sizes");
+_Static_assert(sizeof(usb_desc_ms_os_20) == USB_MS_OS_20_DESC_LEN, "MS OS 2.0 length mismatch");
+
+uint8_t const *tud_descriptor_bos_cb(void)
+{
+    return usb_desc_bos;
+}
+
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
+{
+    if (stage != CONTROL_STAGE_SETUP) {
+        return true;
+    }
+    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR &&
+        request->bmRequestType_bit.direction == TUSB_DIR_IN &&
+        request->bRequest == USB_MS_OS_20_VENDOR_CODE &&
+        request->wValue == 0 &&
+        request->wIndex == USB_MS_OS_20_DESCRIPTOR_INDEX) {
+        return tud_control_xfer(rhport, request, (void *)(uintptr_t)usb_desc_ms_os_20,
+                                sizeof(usb_desc_ms_os_20));
+    }
+    return false;
 }
 
 esp_err_t usb_gadget_start(esp_netif_t **out_netif)
@@ -207,6 +271,7 @@ esp_err_t usb_gadget_start(esp_netif_t **out_netif)
     tinyusb_config_t dev = TINYUSB_DEFAULT_CONFIG();
     // Separate USB NCM handling onto core 0 so relay TLS crypto on core 1 does not starve it.
     dev.task.xCoreID = 0;
+    dev.descriptor.device = &usb_desc_device;
     ESP_RETURN_ON_ERROR(tinyusb_driver_install(&dev), TAG, "USB");
     net.user_context = usb;
     ESP_RETURN_ON_ERROR(tinyusb_net_init(&net), TAG, "NCM");

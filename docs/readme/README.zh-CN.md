@@ -43,7 +43,7 @@
 | 项 | 值 |
 | --- | --- |
 | 板子 | 微雪 ESP32-S3-LCD-1.47(ESP32-S3R8,16 MB flash,8 MB PSRAM) |
-| USB 形态 | NCM + CDC 控制台;板子 `192.168.88.1/24`,经 DHCP 发主机 `192.168.88.2/24`(offer 无 router/DNS;手动静态仍可用) |
+| USB 形态 | 免驱 CDC-NCM(Win 10/11 经 MS OS 2.0 `WINNCM` 自动加载内置 `UsbNcm.sys`,macOS/Linux 原生支持)+ CDC 控制台;板子 `192.168.88.1/24`,经 DHCP 发主机 `192.168.88.2/24`(offer 无 router/DNS;手动静态仍可用) |
 | Wi-Fi 形态 | 2.4 GHz STA(可选)+ 板载配置热点,控制台可随时开关 |
 | 按键 | BOOT = ROM 下载模式 / 复位,RESET = 硬件复位 |
 
@@ -100,7 +100,7 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,124 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,126 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 
