@@ -30,9 +30,9 @@ Wi-Fi 模式下，节点主机名由 STA 的 DHCP DNS 解析（IPv4 A 记录，U
 
 板子在 USB NCM 接口上运行 DHCP 服务器，地址池钉死为 `192.168.88.2`–`192.168.88.2`，offer 不带 router（网关）和 DNS，不会抢占主机默认路由或覆盖主机 DNS。NCM MAC 由板子稳定派生，同一主机拔插后会稳定重得 `192.168.88.2`。
 
-- **Windows**：插入后 Remote NDIS / USB NCM 适配器自动获取 `192.168.88.2/24`（`ipconfig` 确认无默认网关和 DNS），可直接打开 `http://192.168.88.1/`。
-- **macOS**：对应 `en*`（如 `Espressif Device`）自动获取 `192.168.88.2/24`（`ifconfig en*`、`ping -c 3 192.168.88.1`）。
-- **Linux**：对应 `usb0` / `enx*` 自动获取 `192.168.88.2/24`（`ip -br addr`、`ping -c 3 192.168.88.1`）。
+- **Windows**：插入后设备管理器显示 `UsbNcm Host Device`（固件经 CDC-NCM + Microsoft OS 2.0 `WINNCM` 自动绑定 Windows 10 1903+/11 内置 `UsbNcm.sys`，免装第三方驱动），自动获取 `192.168.88.2/24`（`ipconfig` 确认无默认网关和 DNS），可直接打开 `http://192.168.88.1/`。
+- **macOS**：原生 `AppleUSBNCM` 驱动绑定的 `en*`（如 `Espressif Device`）自动获取 `192.168.88.2/24`（`ifconfig en*`、`ping -c 3 192.168.88.1`）。
+- **Linux**：原生 `cdc_ncm` 驱动绑定的 `usb0` / `enx*` 自动获取 `192.168.88.2/24`（`ip -br addr`、`ping -c 3 192.168.88.1`）。
 
 访问本地网页或使用板子自身 Wi-Fi 出口无需配置主机 NAT；若要让板子经主机网络出公网，仍需按下方对应系统开启 NAT 转发。手动静态 `192.168.88.2/24`（网关与 DNS 留空）保留在各系统小节作为回退（Fallback），手动配置优先于 DHCP offer。
 
@@ -123,7 +123,9 @@ ping -c 3 192.168.88.1
 
 ## Windows
 
-默认插入后，Remote NDIS / USB NCM 适配器会通过板子 DHCP 自动获取 `192.168.88.2` 和 `255.255.255.0`（无默认网关和 DNS），用 `ipconfig /all` 核对后即可直接打开 `http://192.168.88.1/`。
+固件使用单配置 CDC-NCM 并附带 Microsoft OS 2.0 `WINNCM` 描述符（`bcdUSB 0x0201`、`PID 0x4021`），Windows 10（1903+）/ 11 会自动加载内置 `UsbNcm.sys`，设备管理器显示 **`UsbNcm Host Device`**，无需安装第三方驱动。默认插入后该适配器会通过板子 DHCP 自动获取 `192.168.88.2` 和 `255.255.255.0`（无默认网关和 DNS），用 `ipconfig /all` 核对后即可直接打开 `http://192.168.88.1/`。
+
+**旧版 Windows 10 手动绑定回退**：若个别旧版 Windows 10 未自动识别（报 Code 28），在设备管理器中右键该未知设备 → **更新驱动程序** → **浏览我的电脑以查找驱动程序** → **让我从计算机上的可用驱动程序列表中选取** → **网络适配器** → 厂商选 **Microsoft** → 型号选 **UsbNcm Host Device**（仍使用系统内置驱动，无需下载）。
 
 **手动静态回退（Fallback）**：若适配器未自动获取地址，在网络连接中找到 USB NCM 适配器，打开 IPv4 属性，手动填写 `192.168.88.2` 和 `255.255.255.0`，网关和 DNS 留空（手动地址优先于 DHCP offer）。
 

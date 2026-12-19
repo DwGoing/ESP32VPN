@@ -48,7 +48,7 @@
 | Item | Value |
 | --- | --- |
 | Board | Waveshare ESP32-S3-LCD-1.47 (ESP32-S3R8, 16 MB flash, 8 MB PSRAM) |
-| USB mode | NCM + CDC console; board `192.168.88.1/24`, serves host `192.168.88.2/24` via DHCP (no router/DNS in offer; manual static still supported) |
+| USB mode | Driverless CDC-NCM (MS OS 2.0 `WINNCM` on Win 10/11, native on macOS & Linux) + CDC console; board `192.168.88.1/24`, serves host `192.168.88.2/24` via DHCP (no router/DNS in offer; manual static still supported) |
 | Wi-Fi mode | 2.4 GHz STA (optional) + onboard config hotspot, both switchable in the console |
 | Buttons | BOOT = ROM download mode / reset, RESET = hardware reset |
 
@@ -107,7 +107,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 124 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 126 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
