@@ -76,8 +76,11 @@ export https_proxy=http://192.168.88.1:1080
 export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ```
 
-The egress selector (host network vs the board's own Wi-Fi) is persisted in NVS and
-applies to newly opened tunnels only.
+On a new computer, set only the proxy above if the board already has a working
+node and can join its saved 2.4 GHz network. The default `host` mode tries USB
+first, falls back to the board's Wi-Fi on dial failure and automatically returns
+to USB after two successful probes. `wifi` uses STA directly. NVS stores the
+selection, and existing connections keep their original path.
 
 ## Web console
 
@@ -107,7 +110,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 133 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 137 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

@@ -2,6 +2,7 @@
 #include "unity.h"
 #include "ss_aead.h"
 #include "sta_dns.h"
+#include "egress.h"
 #include <string.h>
 #include "vectors.h"
 
@@ -150,9 +151,70 @@ static void sta_ntp_reply_parser(void)
     TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, &out));
 }
 
+static void egress_mode_and_usb_exceptions(void)
+{
+    egress_state_t s = {0};
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+    TEST_ASSERT_EQUAL(USB_ONLY, egress_path(s, false, false, false));
+    TEST_ASSERT_EQUAL(STA_ONLY, egress_path(s, true, false, false));
+    TEST_ASSERT_EQUAL(USB_ONLY, egress_path(s, true, true, true));
+    s = egress_fallback(s, 0, true, 1);
+    TEST_ASSERT_EQUAL(USB_ONLY, egress_path(s, false, true, true));
+    TEST_ASSERT_EQUAL(STA_ONLY, egress_path(s, false, false, true));
+    TEST_ASSERT_EQUAL(USB_ONLY, egress_path(s, false, false, false));
+}
+
+static void egress_requires_working_sta(void)
+{
+    egress_state_t s = egress_fallback((egress_state_t){0}, 0, false, 10);
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+    TEST_ASSERT_FALSE(egress_due(s, 100000000));
+    s = egress_fallback(s, 0, true, 20);
+    s = egress_fallback(s, 0, true, 1000);
+    TEST_ASSERT_FALSE(egress_due(s, 60000019));
+    TEST_ASSERT_TRUE(egress_due(s, 60000020));
+}
+
+static void egress_recovery_requires_consecutive_probes(void)
+{
+    egress_state_t s = egress_fallback((egress_state_t){0}, 0, true, 0);
+    s = egress_probed(s, s.generation, true, 59999999);
+    TEST_ASSERT_FALSE(s.confirming);
+    s = egress_probed(s, s.generation, true, 60000000);
+    TEST_ASSERT_TRUE(s.confirming);
+    TEST_ASSERT_FALSE(egress_due(s, 61999999));
+    s = egress_probed(s, s.generation, false, 62000000);
+    TEST_ASSERT_FALSE(s.confirming);
+    TEST_ASSERT_FALSE(egress_due(s, 121999999));
+    s = egress_probed(s, s.generation, true, 122000000);
+    TEST_ASSERT_EQUAL(STA_ONLY, egress_path(s, false, false, true));
+    s = egress_probed(s, s.generation, true, 124000000);
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+    TEST_ASSERT_FALSE(egress_due(s, 200000000));
+    s = egress_fallback(s, 0, true, 200000001);
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+}
+
+static void egress_manual_change_discards_old_results(void)
+{
+    egress_state_t s = egress_fallback((egress_state_t){0}, 0, true, 1);
+    uint32_t old = s.generation;
+    s = egress_reset(s);
+    s = egress_fallback(s, old, true, 2);
+    TEST_ASSERT_EQUAL(HOST_FIRST, egress_path(s, false, false, true));
+    s = egress_fallback(s, s.generation, true, 3);
+    s = egress_probed(s, old, true, 70000000);
+    TEST_ASSERT_FALSE(s.confirming);
+    TEST_ASSERT_TRUE(egress_due(s, 70000000));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(egress_mode_and_usb_exceptions);
+    RUN_TEST(egress_requires_working_sta);
+    RUN_TEST(egress_recovery_requires_consecutive_probes);
+    RUN_TEST(egress_manual_change_discards_old_results);
     RUN_TEST(sta_resolver);
     RUN_TEST(sta_ntp_reply_parser);
     RUN_TEST(header_then_payload);

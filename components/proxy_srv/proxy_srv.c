@@ -85,6 +85,7 @@ proxy_state_t proxy_state(void)
     result = last_result;
     portEXIT_CRITICAL(&state_lock);
     result.gproxy = config.gproxy ? *config.gproxy : false;
+    via_wifi = stream_prefer_wifi(via_wifi);
     if (via_wifi != result.via_wifi || strcmp(result.node_name, node.name)) {
         result.via_wifi = via_wifi;
         strlcpy(result.node_name, node.name, sizeof result.node_name);
@@ -142,19 +143,21 @@ static bool resolve_target_ip(const char *host, bool via_wifi, geoip_ip_t *out)
     if (!host || !out) return false;
     if (dns_parse_literal_ip(host, out)) return true;
 
+    // Keep answers (including negative entries) separate across uplinks.
+    bool preferred = stream_prefer_wifi(via_wifi);
     bool cached_ok = false;
     if (dns_cache && dns_lock) {
         int64_t now = esp_timer_get_time();
         xSemaphoreTake(dns_lock, portMAX_DELAY);
-        bool hit = dns_cache_get(dns_cache, host, now, out, &cached_ok);
+        bool hit = dns_cache_get(&dns_cache[preferred], host, now, out, &cached_ok);
         xSemaphoreGive(dns_lock);
         if (hit) return cached_ok;
     }
 
     uint8_t ip4[4];
-    stream_use_wifi(via_wifi);
+    stream_relay_begin(via_wifi, false);
     bool ok = stream_resolve_v4(host, ip4, 2000);
-    stream_use_wifi(false);
+    bool actual = stream_relay_end();
     if (ok) {
         out->len = 4;
         memcpy(out->bytes, ip4, 4);
@@ -163,7 +166,7 @@ static bool resolve_target_ip(const char *host, bool via_wifi, geoip_ip_t *out)
     if (dns_cache && dns_lock) {
         int64_t now = esp_timer_get_time();
         xSemaphoreTake(dns_lock, portMAX_DELAY);
-        dns_cache_put(dns_cache, host, now, ok ? out : NULL,
+        dns_cache_put(&dns_cache[actual], host, now, ok ? out : NULL,
                       ok ? DNS_CACHE_TTL_US : DNS_CACHE_NEG_TTL_US);
         xSemaphoreGive(dns_lock);
     }
@@ -216,10 +219,9 @@ static void serve(int fd, uint8_t *buf)
         node_t unused;
         bool wifi_egress = false;
         config.current_node(&unused, &wifi_egress);
-        bool direct_wifi = proxy_direct_via_wifi(wifi_egress, target.host);
-        stream_use_wifi(direct_wifi);
+        stream_relay_begin(wifi_egress, proxy_usb_local(target.host));
         int upstream = stream_dial(target.host, target.port);
-        stream_use_wifi(false);
+        bool direct_wifi = stream_relay_end();
         if (upstream < 0) {
             proxy_reply(fd, target.socks, false);
             return;
@@ -244,9 +246,9 @@ static void serve(int fd, uint8_t *buf)
         return;
     }
     // Scope the override to this worker's synchronous dial, including SS.
-    stream_use_wifi(via_wifi);
+    stream_relay_begin(via_wifi, false);
     tunnel_t *s = tunnel_open(&node, target.address, target.length);
-    stream_use_wifi(false);
+    via_wifi = stream_relay_end();
     if (!s) {
         record_result(&node, via_wifi, PROXY_FAILED);
         proxy_reply(fd, target.socks, false);
@@ -287,6 +289,21 @@ static void worker(void *arg)
     }
 }
 
+static void host_monitor(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!stream_probe_due()) continue;
+        // Probe only the selected node, never replay client-supplied DIRECT targets.
+        node_t node;
+        bool wifi;
+        if (config.current_node(&node, &wifi) && !wifi)
+            stream_probe_host(node.host, node.port);
+        else
+            stream_egress_reset(); // No node to probe. Retry on the next host dial.
+    }
+}
+
 static void listener(void *arg)
 {
     int server = (int)(intptr_t)arg;
@@ -309,7 +326,7 @@ esp_err_t proxy_srv_start(const proxy_cfg_t *cfg)
     };
     int server = socket(AF_INET, SOCK_STREAM, 0);
     if (server < 0) return ESP_FAIL;
-    TaskHandle_t tasks[WORKERS] = {0};
+    TaskHandle_t tasks[WORKERS] = {0}, monitor = NULL;
     void *buffers[WORKERS] = {0};
     if (bind(server, (struct sockaddr *)&addr, sizeof addr) || listen(server, WORKERS)) {
         close(server);
@@ -317,9 +334,10 @@ esp_err_t proxy_srv_start(const proxy_cfg_t *cfg)
     }
     config = *cfg;
     dns_lock = xSemaphoreCreateMutex();
-    dns_cache = heap_caps_calloc(1, sizeof *dns_cache, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    dns_cache = heap_caps_calloc(2, sizeof *dns_cache, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!dns_lock || !dns_cache) goto fail;
-    dns_cache_init(dns_cache);
+    dns_cache_init(&dns_cache[0]);
+    dns_cache_init(&dns_cache[1]);
     clients = xQueueCreate(WORKERS, sizeof(int));
     if (!clients) goto fail;
     int count = 0;
@@ -349,11 +367,14 @@ esp_err_t proxy_srv_start(const proxy_cfg_t *cfg)
     if (esp_timer_create(&timer_args, &rate_timer) != ESP_OK ||
         esp_timer_start_periodic(rate_timer, 1000000) != ESP_OK)
         goto fail;
+    if (xTaskCreatePinnedToCore(host_monitor, "host-probe", 6144, NULL, 2, &monitor, 1) != pdPASS)
+        goto fail;
     if (xTaskCreatePinnedToCore(listener, "proxy", 4096, (void *)(intptr_t)server,
                                 4, NULL, 1) != pdPASS) goto fail;
     ESP_LOGI("proxy", "listening USB + STA LAN :%u workers=%d", cfg->listen_port, count);
     return ESP_OK;
 fail:
+    if (monitor) vTaskDelete(monitor);
     if (rate_timer) {
         esp_timer_stop(rate_timer);
         esp_timer_delete(rate_timer);
