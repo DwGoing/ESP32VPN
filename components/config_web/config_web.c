@@ -7,6 +7,7 @@
 #include "geoip_ctl.h"
 #include "probe.h"
 #include "proxy_srv.h"
+#include "stream_io.h"
 #include "usb_gadget.h"
 #include "esp_system.h"
 #include "esp_rom_crc.h"
@@ -54,6 +55,7 @@ static char ap_key[16];
 static bool ap_key_set;
 static char connected_ssid[33];
 static bool sta_manual_off;
+static bool sta_auto_failed;
 static wifi_config_t hotspot;
 static atomic_bool portal;
 static char last_error[96];
@@ -526,6 +528,7 @@ static esp_err_t join_wifi_ex(const char *ssid, const char *pwd, bool check_gen,
         if (!cancelled) {
             strlcpy(connected_ssid, ssid, sizeof connected_ssid);
             sta_manual_off = false;
+            sta_auto_failed = false;
         }
         xSemaphoreGive(lock);
         if (cancelled) {
@@ -1236,6 +1239,7 @@ static esp_err_t post(httpd_req_t *r)
         pos += n;
     }
     cJSON *body = cJSON_ParseWithOpts(raw, NULL, true);
+    ESP_LOGI("post", "%s len=%u raw='%s'", r->uri, (unsigned)r->content_len, raw);
     free(raw);
     if (!cJSON_IsObject(body)) {
         cJSON_Delete(body);
@@ -1512,32 +1516,48 @@ static esp_err_t start_http(void)
 static void setup_notice(void *arg)
 {
     unsigned ticks = 0;
+    unsigned ntp_retry = 0;
     while (true) {
-        if (atomic_load(&portal)) {
-            if (ticks++ % 20 == 0)
-                ESP_LOGI(TAG, "setup AP=%s key=%s", hotspot.ap.ssid, hotspot.ap.password);
-        } else if (!(xEventGroupGetBits(wifi_bits) & STA_UP) &&
-                   !async_ops_wifi_busy(&async_ops) &&
-                   xSemaphoreTake(wifi_lock, 0) == pdTRUE) {
+        bool is_portal = atomic_load(&portal);
+        if (is_portal && ticks++ % 20 == 0)
+            ESP_LOGI(TAG, "setup AP=%s key=%s", hotspot.ap.ssid, hotspot.ap.password);
+        if (!(xEventGroupGetBits(wifi_bits) & STA_UP) &&
+            !async_ops_wifi_busy(&async_ops) &&
+            xSemaphoreTake(wifi_lock, 0) == pdTRUE) {
             xSemaphoreTake(lock, portMAX_DELAY);
             unsigned count = networks.count;
             bool manual_off = ap_manual_set && !ap_manual;
+            bool manual_on = ap_manual_set && ap_manual;
             bool sta_off = sta_manual_off;
+            bool auto_failed = sta_auto_failed;
             network_t net = count ? networks.saved[networks.active] : (network_t){0};
             xSemaphoreGive(lock);
+            is_portal = atomic_load(&portal);
             if (!(xEventGroupGetBits(wifi_bits) & STA_UP) && !async_ops_wifi_busy(&async_ops)) {
-                wifi_idle_action_t act = wifi_idle_action(count, manual_off, sta_off);
-                if (act == WIFI_ACTION_JOIN) {
+                if (wifi_should_auto_join(is_portal, manual_on, auto_failed, count, sta_off)) {
                     esp_err_t rc = join_wifi_ex(net.ssid, net.password, false, 0);
                     if (rc != ESP_OK && rc != ESP_ERR_INVALID_STATE) {
+                        xSemaphoreTake(lock, portMAX_DELAY);
+                        sta_auto_failed = true;
+                        xSemaphoreGive(lock);
                         ESP_ERROR_CHECK_WITHOUT_ABORT(start_ap());
                         record_error("Wi-Fi 已断开，请重新配网");
                     }
-                } else if (act == WIFI_ACTION_START_AP) {
+                } else if (!is_portal && wifi_idle_action(count, manual_off, sta_off) == WIFI_ACTION_START_AP) {
                     ESP_ERROR_CHECK_WITHOUT_ABORT(start_ap());
                 }
             }
             xSemaphoreGive(wifi_lock);
+        }
+        if ((xEventGroupGetBits(wifi_bits) & STA_UP) && time(NULL) < 1700000000) {
+            if (ntp_retry == 0 || ntp_retry >= 30) {
+                ntp_retry = 1;
+                stream_sta_sync_time();
+            } else {
+                ntp_retry++;
+            }
+        } else {
+            ntp_retry = 0;
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }

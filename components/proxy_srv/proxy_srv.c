@@ -137,7 +137,7 @@ static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const no
     }
 }
 
-static bool resolve_target_ip(const char *host, geoip_ip_t *out)
+static bool resolve_target_ip(const char *host, bool via_wifi, geoip_ip_t *out)
 {
     if (!host || !out) return false;
     if (dns_parse_literal_ip(host, out)) return true;
@@ -152,7 +152,9 @@ static bool resolve_target_ip(const char *host, geoip_ip_t *out)
     }
 
     uint8_t ip4[4];
+    stream_use_wifi(via_wifi);
     bool ok = stream_resolve_v4(host, ip4, 2000);
+    stream_use_wifi(false);
     if (ok) {
         out->len = 4;
         memcpy(out->bytes, ip4, 4);
@@ -166,6 +168,12 @@ static bool resolve_target_ip(const char *host, geoip_ip_t *out)
         xSemaphoreGive(dns_lock);
     }
     return ok;
+}
+
+static const char *proto_label(const proxy_target_t *t)
+{
+    if (t->socks) return "SOCKS5";
+    return t->http_plain ? "HTTP" : "CONNECT";
 }
 
 static void serve(int fd, uint8_t *buf)
@@ -190,8 +198,11 @@ static void serve(int fd, uint8_t *buf)
     }
     if (config.rules_lock) xSemaphoreGive(config.rules_lock);
     if (need_geoip) {
+        node_t unused;
+        bool via_wifi = false;
+        config.current_node(&unused, &via_wifi);
         geoip_ip_t ip = {0};
-        bool have_ip = resolve_target_ip(target.host, &ip);
+        bool have_ip = resolve_target_ip(target.host, via_wifi, &ip);
         if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
         if (config.gproxy && *config.gproxy) {
             action = ROUTE_PROXY;
@@ -202,12 +213,28 @@ static void serve(int fd, uint8_t *buf)
         if (config.rules_lock) xSemaphoreGive(config.rules_lock);
     }
     if (action == ROUTE_DIRECT) {
+        node_t unused;
+        bool wifi_egress = false;
+        config.current_node(&unused, &wifi_egress);
+        bool direct_wifi = proxy_direct_via_wifi(wifi_egress, target.host);
+        stream_use_wifi(direct_wifi);
         int upstream = stream_dial(target.host, target.port);
-        if (!proxy_reply(fd, target.socks, upstream >= 0) && upstream >= 0) {
-            ESP_LOGI("proxy", "%s DIRECT port=%u via=USB_NCM", target.socks ? "SOCKS5" : "CONNECT", target.port);
-            bridge(fd, upstream, NULL, buf, NULL, false);
+        stream_use_wifi(false);
+        if (upstream < 0) {
+            proxy_reply(fd, target.socks, false);
+            return;
         }
-        if (upstream >= 0) close(upstream);
+        bool ready = target.http_plain
+            ? proxy_send(upstream, target.replay, target.replay_len) == 0
+            : proxy_reply(fd, target.socks, true) == 0;
+        if (!ready && target.http_plain)
+            proxy_reply(fd, false, false);
+        if (ready) {
+            ESP_LOGI("proxy", "%s DIRECT port=%u via=%s", proto_label(&target), target.port,
+                     direct_wifi ? "WIFI_STA" : "USB_NCM");
+            bridge(fd, upstream, NULL, buf, NULL, direct_wifi);
+        }
+        close(upstream);
         return;
     }
     node_t node;
@@ -220,15 +247,29 @@ static void serve(int fd, uint8_t *buf)
     stream_use_wifi(via_wifi);
     tunnel_t *s = tunnel_open(&node, target.address, target.length);
     stream_use_wifi(false);
-    bool ok = s != NULL;
-    if (!ok) record_result(&node, via_wifi, PROXY_FAILED);
-    if (!proxy_reply(fd, target.socks, ok) && ok) {
+    if (!s) {
+        record_result(&node, via_wifi, PROXY_FAILED);
+        proxy_reply(fd, target.socks, false);
+        return;
+    }
+    bool ready;
+    if (target.http_plain) {
+        ready = tunnel_write(s, target.replay, target.replay_len) == (ssize_t)target.replay_len;
+        if (ready) record_bytes(target.replay_len, 0);
+        else {
+            record_result(&node, via_wifi, PROXY_FAILED);
+            proxy_reply(fd, false, false);
+        }
+    } else {
+        ready = proxy_reply(fd, target.socks, true) == 0;
+    }
+    if (ready) {
         struct sockaddr_in src = {0};
         socklen_t len = sizeof src;
         char ip[INET_ADDRSTRLEN] = "?";
         if (!getsockname(tunnel_fd(s), (struct sockaddr *)&src, &len))
             inet_ntop(AF_INET, &src.sin_addr, ip, sizeof ip);
-        ESP_LOGI("proxy", "%s PROXY port=%u via=%s src=%s", target.socks ? "SOCKS5" : "CONNECT",
+        ESP_LOGI("proxy", "%s PROXY port=%u via=%s src=%s", proto_label(&target),
                  target.port, via_wifi ? "WIFI_STA" : "USB_NCM", ip);
         bridge(fd, tunnel_fd(s), s, buf, &node, via_wifi);
     }

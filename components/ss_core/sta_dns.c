@@ -91,3 +91,18 @@ uint32_t sta_dns_answer(const uint8_t *query, size_t qlen, const uint8_t *pkt, s
     }
     return 0;
 }
+
+bool sta_ntp_parse(const uint8_t *pkt, size_t len, uint32_t *unix_sec)
+{
+    if (!pkt || !unix_sec || len < 48) return false;
+    uint8_t li = pkt[0] >> 6;
+    uint8_t mode = pkt[0] & 0x07;
+    if (li == 3 || mode != 4 || pkt[1] == 0) return false;
+    uint32_t ntp_sec = ((uint32_t)pkt[40] << 24) | ((uint32_t)pkt[41] << 16) |
+                       ((uint32_t)pkt[42] << 8) | (uint32_t)pkt[43];
+    const uint32_t NTP_UNIX_DELTA = 2208988800u;
+    const uint32_t MIN_VALID_UNIX = 1700000000u;
+    if (ntp_sec < NTP_UNIX_DELTA + MIN_VALID_UNIX) return false;
+    *unix_sec = ntp_sec - NTP_UNIX_DELTA;
+    return true;
+}

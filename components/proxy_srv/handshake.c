@@ -66,48 +66,144 @@ static int socks5(int fd, proxy_target_t *t)
     return 0;
 }
 
-static int http_connect(int fd, proxy_target_t *t)
+static int parse_port(const char *s, size_t len, uint16_t *out)
 {
-    // Consume exactly through the blank line so a pipelined ClientHello survives.
-    char line[320] = "C";
-    size_t used = 1;
-    uint32_t tail = 0;
-    bool first = true;
-    for (size_t i = 1; i <= 8192; i++) {
-        uint8_t c;
-        if (take(fd, &c, 1) || !c) return -1;
-        tail = tail << 8 | c;
-        if (first) {
-            if ((tail & 0xffff) == 0x0d0a) {
-                line[used-1] = 0;
-                first = false;
-            } else if (used < sizeof line) line[used++] = c;
-            else return -1;
-        }
-        if (tail == 0x0d0a0d0a) break;
-        if (i == 8192) return -1;
-    }
-    if (strncmp(line, "CONNECT ", 8)) return -1;
-    char *host = line + 8, *ver = strchr(host, ' ');
-    if (!ver || (strcmp(ver, " HTTP/1.1") && strcmp(ver, " HTTP/1.0"))) return -1;
-    *ver = 0;
-    char *port = strrchr(host, ':');
-    if (!port) return -1;
-    *port++ = 0;
+    if (!len) return -1;
     unsigned value = 0;
-    for (; *port; ++port) {
-        if (*port < '0' || *port > '9') return -1;
-        value = 10*value + (*port - '0');
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        value = 10 * value + (unsigned)(s[i] - '0');
         if (value > 65535) return -1;
     }
-    if (*host == '[') {
-        char *end = strchr(++host, ']');
-        if (!end || end[1]) return -1;
-        *end = 0;
+    if (!value) return -1;
+    *out = (uint16_t)value;
+    return 0;
+}
+
+static int parse_authority(const char *auth, size_t len, uint16_t default_port,
+                           char *host_out, size_t host_cap, uint16_t *port_out)
+{
+    if (!len) return -1;
+    const char *host = auth;
+    size_t host_len = 0;
+    uint16_t port = default_port;
+    if (auth[0] == '[') {
+        const char *end = memchr(auth + 1, ']', len - 1);
+        if (!end) return -1;
+        host = auth + 1;
+        host_len = (size_t)(end - host);
+        size_t rest_off = (size_t)(end - auth) + 1;
+        if (rest_off == len) {
+            if (!default_port) return -1;
+            port = default_port;
+        } else if (auth[rest_off] == ':') {
+            if (parse_port(auth + rest_off + 1, len - rest_off - 1, &port)) return -1;
+        } else {
+            return -1;
+        }
+        if (!host_len || host_len >= host_cap) return -1;
+        memcpy(host_out, host, host_len);
+        host_out[host_len] = 0;
+        struct in6_addr v6_tmp;
+        if (inet_pton(AF_INET6, host_out, &v6_tmp) != 1) return -1;
+    } else {
+        const char *colon = NULL;
+        for (size_t i = len; i > 0; i--) {
+            if (auth[i - 1] == ':') {
+                colon = auth + i - 1;
+                break;
+            }
+        }
+        if (colon) {
+            host_len = (size_t)(colon - auth);
+            if (parse_port(colon + 1, (size_t)((auth + len) - (colon + 1)), &port)) return -1;
+        } else {
+            if (!default_port) return -1;
+            host_len = len;
+            port = default_port;
+        }
+        if (!host_len || host_len >= host_cap) return -1;
+        memcpy(host_out, host, host_len);
+        host_out[host_len] = 0;
     }
-    if (strlen(host) >= sizeof t->host) return -1;
-    strcpy(t->host, host);
-    t->port = value;
+    *port_out = port;
+    return 0;
+}
+
+static int http_request(int fd, uint8_t first, proxy_target_t *t)
+{
+    t->replay[0] = first;
+    size_t len = 1;
+    bool got_crlf = false;
+    while (len < PROXY_REPLAY_MAX) {
+        uint8_t c;
+        if (take(fd, &c, 1) || !c) return -1;
+        t->replay[len++] = c;
+        if (len >= 2 && t->replay[len - 2] == '\r' && t->replay[len - 1] == '\n') {
+            got_crlf = true;
+            break;
+        }
+    }
+    if (!got_crlf) return -1;
+    size_t line_len = len - 2;
+    const char *line = (const char *)t->replay;
+
+    if (line_len >= 8 && !memcmp(line, "CONNECT ", 8)) {
+        if (line_len >= 320) return -1;
+        // Consume exactly through the blank line so a pipelined ClientHello survives.
+        uint32_t tail = 0x0d0a;
+        for (size_t i = len; i < 8192; i++) {
+            uint8_t c;
+            if (take(fd, &c, 1) || !c) return -1;
+            tail = (tail << 8) | c;
+            if (tail == 0x0d0a0d0a) break;
+            if (i + 1 == 8192) return -1;
+        }
+        const char *ver = memchr(line + 8, ' ', line_len - 8);
+        if (!ver) return -1;
+        size_t ver_len = (size_t)((line + line_len) - ver);
+        if (ver_len != 9 || (memcmp(ver, " HTTP/1.1", 9) && memcmp(ver, " HTTP/1.0", 9))) return -1;
+        if (parse_authority(line + 8, (size_t)(ver - (line + 8)), 0,
+                            t->host, sizeof t->host, &t->port))
+            return -1;
+        t->http_plain = false;
+        t->replay_len = 0;
+        return 0;
+    }
+
+    const char *sp1 = memchr(line, ' ', line_len);
+    if (!sp1) return -1;
+    size_t mlen = (size_t)(sp1 - line);
+    if (mlen < 1 || mlen > 15) return -1;
+    for (size_t i = 0; i < mlen; i++) {
+        if (line[i] < 'A' || line[i] > 'Z') return -1;
+    }
+    const char *uri = sp1 + 1;
+    size_t rem = (size_t)((line + line_len) - uri);
+    const char *sp2 = memchr(uri, ' ', rem);
+    if (!sp2) return -1;
+    size_t uri_len = (size_t)(sp2 - uri);
+    for (size_t i = 0; i < uri_len; i++) {
+        unsigned char c = (unsigned char)uri[i];
+        if (c <= 32 || c >= 127) return -1;
+    }
+    size_t ver_len = (size_t)((line + line_len) - sp2);
+    if (ver_len != 9 || (memcmp(sp2, " HTTP/1.1", 9) && memcmp(sp2, " HTTP/1.0", 9))) return -1;
+    if (uri_len <= 7 ||
+        (uri[0] | 0x20) != 'h' || (uri[1] | 0x20) != 't' ||
+        (uri[2] | 0x20) != 't' || (uri[3] | 0x20) != 'p' ||
+        uri[4] != ':' || uri[5] != '/' || uri[6] != '/')
+        return -1;
+    const char *auth = uri + 7;
+    const char *auth_end = auth;
+    while (auth_end < sp2 && *auth_end != '/' && *auth_end != '?' && *auth_end != '#')
+        auth_end++;
+    if (auth_end == auth) return -1;
+    if (parse_authority(auth, (size_t)(auth_end - auth), 80,
+                        t->host, sizeof t->host, &t->port))
+        return -1;
+    t->http_plain = true;
+    t->replay_len = len;
     return 0;
 }
 
@@ -117,7 +213,7 @@ int proxy_handshake(int fd, proxy_target_t *t)
     uint8_t first;
     if (take(fd, &first, 1)) return -1;
     t->socks = first == 5;
-    if (t->socks ? socks5(fd, t) : (first != 'C' || http_connect(fd, t))) return -1;
+    if (t->socks ? socks5(fd, t) : (first < 'A' || first > 'Z' || http_request(fd, first, t))) return -1;
     if (!t->port || !t->host[0]) return -1;
     uint8_t *p = t->address;
     if (inet_pton(AF_INET, t->host, p+1) == 1) {

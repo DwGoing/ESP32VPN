@@ -21,3 +21,13 @@ static inline routing_action_t proxy_route_decide(const bool *gproxy,
     bool have = dns_cache_resolve(cache, host, now_us, resolver, resolver_ctx, &ip);
     return routing_eval(rules, host, port, geoip, have ? &ip : NULL);
 }
+
+static inline bool proxy_direct_via_wifi(bool wifi_egress, const char *host)
+{
+    if (!wifi_egress || !host) return false;
+    geoip_ip_t ip = {0};
+    if (dns_parse_literal_ip(host, &ip) && ip.len == 4 &&
+        ip.bytes[0] == 192 && ip.bytes[1] == 168 && ip.bytes[2] == 88)
+        return false;
+    return true;
+}

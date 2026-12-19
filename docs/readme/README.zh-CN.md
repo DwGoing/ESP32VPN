@@ -27,7 +27,7 @@
 
 - **两种形态** —— USB 网关(同线供电与配置,无需 Wi-Fi),或 2.4 GHz Wi-Fi STA
   独立运行(板载热点供配置);局域网设备两种皆可访问。
-- **代理常开** —— `:1080` 的 SOCKS5 与 HTTP CONNECT(USB 侧 `192.168.88.1`),
+- **代理常开** —— `:1080` 的 SOCKS5、HTTP CONNECT 与普通 HTTP 绝对路径代理(USB 侧 `192.168.88.1`),
   固定核 1;UI 任务在核 0,中继栈落 PSRAM。
 - **规则分流** —— Clash 子集(`DOMAIN*`、`IP-CIDR*`、`DST-PORT`、`GEOIP`、`MATCH`,
   256 条存 NVS)、旁路规则的全局 PROXY 开关、CN-only 内置 GEOIP blob + 懒解析 LRU。
@@ -65,7 +65,7 @@ idf.py -p /dev/cu.usbmodem14301 flash
 ## 使用代理
 
 ```sh
-export http_proxy=http://192.168.88.1:1080    # HTTP CONNECT
+export http_proxy=http://192.168.88.1:1080    # HTTP 绝对路径代理 / CONNECT
 export https_proxy=http://192.168.88.1:1080
 export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ```
@@ -100,7 +100,7 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,126 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,133 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 

@@ -9,6 +9,7 @@
 #ifdef ESP_PLATFORM
 #include "usb_gadget.h"
 #include "sta_dns.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include <arpa/inet.h>
 #include "esp_timer.h"
@@ -20,6 +21,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static uint32_t sta_lookup(esp_netif_t *sta, const char *host);
 
 static _Thread_local int64_t deadline;
 static _Thread_local bool via_wifi;
@@ -91,6 +95,13 @@ bool stream_resolve_v4(const char *host, uint8_t out_ip[4], int timeout_ms)
         memcpy(out_ip, &numeric.s_addr, 4);
         return true;
     }
+    if (via_wifi) {
+        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        uint32_t ip = sta ? sta_lookup(sta, host) : 0;
+        if (!ip) return false;
+        memcpy(out_ip, &ip, 4);
+        return true;
+    }
     uint32_t ip = lookup_until(host, esp_timer_get_time() + (int64_t)timeout_ms * 1000);
     if (!ip) return false;
     memcpy(out_ip, &ip, 4);
@@ -152,6 +163,46 @@ static uint32_t sta_lookup(esp_netif_t *sta, const char *host)
         if (ip) return ip;
     }
     return 0;
+}
+
+bool stream_sta_sync_time(void)
+{
+    if (time(NULL) >= 1700000000) return true;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta || !esp_netif_is_netif_up(sta)) return false;
+    static const char *const servers[] = {
+        "pool.ntp.org",
+        "ntp.aliyun.com",
+        "time.cloudflare.com",
+    };
+    for (size_t i = 0; i < sizeof servers / sizeof servers[0]; i++) {
+        uint32_t ip = sta_lookup(sta, servers[i]);
+        if (!ip) continue;
+        int fd = uplink_socket(sta, SOCK_DGRAM);
+        if (fd < 0) return false;
+        struct timeval timeout = {.tv_sec = 2};
+        struct sockaddr_in server = {
+            .sin_family = AF_INET,
+            .sin_port = htons(123),
+            .sin_addr.s_addr = ip,
+        };
+        uint8_t req[48] = {0x23};
+        uint8_t rep[48];
+        ssize_t n = -1;
+        if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
+            !connect(fd, (struct sockaddr *)&server, sizeof server) &&
+            send(fd, req, sizeof req, 0) == (ssize_t)sizeof req)
+            n = recv(fd, rep, sizeof rep, 0);
+        close(fd);
+        uint32_t unix_sec = 0;
+        if (n >= 48 && sta_ntp_parse(rep, (size_t)n, &unix_sec)) {
+            struct timeval tv = {.tv_sec = (time_t)unix_sec, .tv_usec = 0};
+            settimeofday(&tv, NULL);
+            ESP_LOGI("sntp", "STA synced epoch=%lu via=%s", (unsigned long)unix_sec, servers[i]);
+            return true;
+        }
+    }
+    return false;
 }
 
 static int timed_dial(const char *host, uint16_t port)

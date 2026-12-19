@@ -208,6 +208,19 @@ static void idle_action_empty_starts_ap_unless_ap_manual_off(void)
     TEST_ASSERT_EQUAL(WIFI_ACTION_NONE, wifi_idle_action(0, true, true));
 }
 
+static void apsta_auto_join_respects_ap_manual_and_failure_latch(void)
+{
+    TEST_ASSERT_TRUE(wifi_should_auto_join(true, true, false, 1, false));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(true, true, true, 1, false));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(true, false, false, 1, false));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(true, true, false, 1, true));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(true, true, false, 0, false));
+    TEST_ASSERT_TRUE(wifi_should_auto_join(false, false, false, 1, false));
+    TEST_ASSERT_TRUE(wifi_should_auto_join(false, false, true, 1, false));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(false, false, false, 1, true));
+    TEST_ASSERT_FALSE(wifi_should_auto_join(false, true, false, 0, false));
+}
+
 static void clear_connected_ssid_falls_back_on_remove(void)
 {
     networks_t n = {0};
@@ -933,6 +946,7 @@ int main(void)
     RUN_TEST(remove_frees_slot_for_update);
     RUN_TEST(idle_action_respects_sta_manual_off);
     RUN_TEST(idle_action_empty_starts_ap_unless_ap_manual_off);
+    RUN_TEST(apsta_auto_join_respects_ap_manual_and_failure_latch);
     RUN_TEST(clear_connected_ssid_falls_back_on_remove);
     RUN_TEST(remove_other_ssid_keeps_connected_ssid);
     RUN_TEST(answer_ap_only);

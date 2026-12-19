@@ -106,10 +106,55 @@ static void sta_resolver(void)
     }
 }
 
+static void sta_ntp_reply_parser(void)
+{
+    /* Unix 1766146800 -> NTP 3975135600 (0xECEED170) */
+    const uint32_t expected_unix = 1766146800u;
+    const uint32_t ntp_sec = expected_unix + 2208988800u;
+    uint8_t pkt[48] = {0};
+    pkt[0] = (0u << 6) | (4u << 3) | 4u; /* LI=0, VN=4, Mode=4 (server) */
+    pkt[1] = 2;                          /* Stratum=2 */
+    pkt[40] = (uint8_t)(ntp_sec >> 24);
+    pkt[41] = (uint8_t)(ntp_sec >> 16);
+    pkt[42] = (uint8_t)(ntp_sec >> 8);
+    pkt[43] = (uint8_t)ntp_sec;
+
+    uint32_t out = 0;
+    TEST_ASSERT_TRUE(sta_ntp_parse(pkt, sizeof pkt, &out));
+    TEST_ASSERT_EQUAL_UINT32(expected_unix, out);
+
+    TEST_ASSERT_FALSE(sta_ntp_parse(NULL, sizeof pkt, &out));
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, NULL));
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, 47, &out));
+
+    /* LI=3 (unsynchronized) */
+    pkt[0] = (3u << 6) | (4u << 3) | 4u;
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, &out));
+
+    /* Mode=3 (client, not server) */
+    pkt[0] = (0u << 6) | (4u << 3) | 3u;
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, &out));
+
+    /* Stratum=0 (kiss-o'-death) */
+    pkt[0] = (0u << 6) | (4u << 3) | 4u;
+    pkt[1] = 0;
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, &out));
+
+    /* Pre-1700000000 timestamp */
+    pkt[1] = 2;
+    uint32_t old_ntp = 1699999999u + 2208988800u;
+    pkt[40] = (uint8_t)(old_ntp >> 24);
+    pkt[41] = (uint8_t)(old_ntp >> 16);
+    pkt[42] = (uint8_t)(old_ntp >> 8);
+    pkt[43] = (uint8_t)old_ntp;
+    TEST_ASSERT_FALSE(sta_ntp_parse(pkt, sizeof pkt, &out));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(sta_resolver);
+    RUN_TEST(sta_ntp_reply_parser);
     RUN_TEST(header_then_payload);
     RUN_TEST(cipher_whitelist);
     RUN_TEST(authenticate_both_records);
