@@ -1,11 +1,15 @@
 #pragma once
 #include "subparse.h"
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "geoip.h"
 #include "routing.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+
+typedef void (*proxy_local_portal_fn)(int fd, const uint8_t *first_line, size_t first_line_len);
 
 typedef struct {
     uint16_t listen_port;
@@ -15,6 +19,7 @@ typedef struct {
     SemaphoreHandle_t rules_lock;
     const bool *gproxy;
     const geoip_db_t *geoip;
+    proxy_local_portal_fn serve_local_portal;
 } proxy_cfg_t;
 
 // Snapshot the selected node and egress together on each new connection.

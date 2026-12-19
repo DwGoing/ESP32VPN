@@ -491,6 +491,36 @@ static void direct_via_wifi_keeps_usb_subnet_local(void)
     TEST_ASSERT_TRUE(proxy_direct_via_wifi(true, "10.0.0.2"));
 }
 
+static void usb_self_matches_board_ip_only(void)
+{
+    TEST_ASSERT_TRUE(proxy_usb_self("192.168.88.1"));
+    TEST_ASSERT_FALSE(proxy_usb_self("192.168.88.2"));
+    TEST_ASSERT_FALSE(proxy_usb_self("192.168.88.3"));
+    TEST_ASSERT_FALSE(proxy_usb_self("10.0.0.1"));
+    TEST_ASSERT_FALSE(proxy_usb_self("example.com"));
+    TEST_ASSERT_FALSE(proxy_usb_self("[::1]"));
+    TEST_ASSERT_FALSE(proxy_usb_self(NULL));
+    TEST_ASSERT_FALSE(proxy_usb_self(""));
+    TEST_ASSERT_TRUE(proxy_usb_local("192.168.88.1"));
+    TEST_ASSERT_TRUE(proxy_usb_local("192.168.88.2"));
+}
+
+static void local_portal_action_ports_and_self_ip(void)
+{
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_PORTAL, proxy_local_portal_action("192.168.88.1", 80, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_PORTAL, proxy_local_portal_action("192.168.88.1", 80, "10.0.0.167"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_REJECT, proxy_local_portal_action("192.168.88.1", 443, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_REJECT, proxy_local_portal_action("192.168.88.1", 1080, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_REJECT, proxy_local_portal_action("192.168.88.1", 8080, NULL));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_PORTAL, proxy_local_portal_action("10.0.0.167", 80, "10.0.0.167"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_REJECT, proxy_local_portal_action("10.0.0.167", 443, "10.0.0.167"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("192.168.88.2", 80, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("192.168.88.2", 8010, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("10.0.0.2", 80, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("example.com", 80, "192.168.88.1"));
+    TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("2001:db8::1", 80, "192.168.88.1"));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -517,5 +547,7 @@ int main(void)
     RUN_TEST(http_get_ipv6_literal);
     RUN_TEST(http_get_rejects_malformed_requests);
     RUN_TEST(direct_via_wifi_keeps_usb_subnet_local);
+    RUN_TEST(usb_self_matches_board_ip_only);
+    RUN_TEST(local_portal_action_ports_and_self_ip);
     return UNITY_END();
 }

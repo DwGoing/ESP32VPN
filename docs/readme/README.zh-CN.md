@@ -100,7 +100,7 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,142 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,153 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 

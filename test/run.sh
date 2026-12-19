@@ -19,7 +19,8 @@ case "$component" in
     routing) set -- -Itest/include -Icomponents/geoip/include -Icomponents/routing/include components/routing/routing.c components/geoip/geoip.c components/geoip/geoip_blob.c ;;
     config_web) set -- -Itest/include -Icomponents/geoip/include -Icomponents/config_web \
         components/config_web/portal.c components/config_web/filter.c components/config_web/geoip_ctl.c \
-        components/config_web/async_ops.c components/geoip/geoip.c components/geoip/geoip_blob.c -pthread ;;
+        components/config_web/async_ops.c components/config_web/local_portal.c \
+        components/geoip/geoip.c components/geoip/geoip_blob.c -pthread ;;
     usb_gadget) set -- -Icomponents/usb_gadget ;;
     proxy_srv) set -- -Itest/include -Icomponents/geoip/include -Icomponents/routing/include -Icomponents/proxy_srv components/proxy_srv/handshake.c components/proxy_srv/rate.c components/proxy_srv/dns_cache.c components/routing/routing.c components/geoip/geoip.c components/geoip/geoip_blob.c ;;
     subparse)
