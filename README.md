@@ -82,7 +82,11 @@ DNS-free literal-IP TCP probe (`223.5.5.5:53` / `1.1.1.1:53`, 3 s budget, one
 30 s retry) over USB and writes `host` or `wifi` to NVS while keeping runtime
 `host→STA` fallback active. Manual `wifi→host` switches open a confirmation
 modal with a live probe and copyable Windows NAT recipe; `host→wifi` applies
-immediately. Existing connections keep their original path.
+immediately. In `host` mode, paired TCP probes compare USB and STA every
+60 s with a 50 ms tolerance. A confirmed route change closes existing proxy
+relays (except USB-local DIRECT). Clients can reconnect on the new route.
+See [dual-path selection and bench results](docs/PLAN-DUALPATH-RTT-INTERRUPT.md)
+for recovery rules and the live `/api/status` fields.
 
 ## Web console
 
@@ -112,7 +116,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 142 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 146 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

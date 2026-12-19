@@ -26,9 +26,9 @@ curl --noproxy '*' -fsS "$gateway/api/nodes?audit=1" | python3 -c 'import json,s
 curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"host"}' "$gateway/api/egress" -o /dev/null
 ```
 
-首次升级默认 `host`。只有 `host` 和 `wifi` 两个值。无效名称返回 422，保留原选择。每条新建的 PROXY 连接同时读取节点和出口，已连接的隧道保持原路径。STA 断开时仍可保存 `wifi`，此时隧道连接失败，重新连上 STA 或手动选择 `host` 后再试。两种模式下 USB、局域网服务和 AP 配网方式相同。
+首次升级默认 `host`。只有 `host` 和 `wifi` 两个值。无效名称返回 422，保留原选择。每条新建的 PROXY 连接同时读取节点和出口。确认更换实际出口后，已有 PROXY 和非 USB 子网 DIRECT 连接关闭，由客户端重连。STA 断开时仍可保存 `wifi`，此时隧道连接失败，重新连上 STA 或手动选择 `host` 后再试。两种模式下 USB、局域网服务和 AP 配网方式相同。
 
-**主机网络（`host`）** 优先走 USB。STA 已联网时，先给 USB 上游域名解析和 TCP 建连合计 2.5 秒；失败后在同一次请求中通过 STA 重试。STA 建连成功后，后续 PROXY、非 USB 子网 DIRECT 与 GEOIP 查询优先走 STA。约 60 秒后，板子经 USB 探测当前节点的 TCP 端口，首次成功约 2 秒后复核，连续两次成功才切回。失败后约 60 秒再试。若没有可探测节点，下次拨号重试主机。STA 掉线时新连接直接尝试 USB。隧道握手失败和传输中断不会自动重放。切换仅在内存中生效，网页和 NVS 的 `egress` 继续显示 `host`。串口可见 `fallback via=WIFI_STA` 或 `host recovered via=USB_NCM`。
+**主机网络（`host`）** 初始优先走 USB。双路可用时，约每 60 秒比较两路到 `223.5.5.5:53` 的 TCP 连接耗时，差距达到 50 ms 才按速度换路。详情见[双路 RTT 选型与打断](PLAN-DUALPATH-RTT-INTERRUPT.md)。当前优先 USB 且 STA 已联网时，先给 USB 上游域名解析和 TCP 建连合计 2.5 秒；失败后在同一次请求中通过 STA 重试。STA 建连成功后，后续 PROXY、非 USB 子网 DIRECT 与 GEOIP 查询优先走 STA。约 60 秒后，板子经 USB 探测当前节点的 TCP 端口，满足回切条件约 2 秒后复核，连续两次满足才切回。失败后约 60 秒再试。若没有可探测节点，以同一字面 IP 的 TCP 探针检查主机可达性。STA 掉线时新连接直接尝试 USB。隧道握手失败和传输中断不会自动重放。切换仅在内存中生效，网页和 NVS 的 `egress` 继续显示 `host`。串口可见 `fallback via=WIFI_STA` 或 `host recovered via=USB_NCM`。
 
 Wi-Fi 模式下，新建 PROXY 隧道、非 `192.168.88.0/24` 的 DIRECT 流量、GEOIP 域名解析及冷启动 SNTP 校时回退均走 STA（节点与业务域名由 STA 的 DHCP DNS 解析，IPv4 A 记录，UDP；冷启动若 `default_netif` 无公网，则经 STA 依次查询 `pool.ntp.org`、`ntp.aliyun.com`、`time.cloudflare.com`）。手动开启配置热点（`ap_manual=true`）且已保存 Wi-Fi 时，上电会以 APSTA 共存方式自动重连 STA（自动重试失败后锁存以免持续打扰，手动连接成功即清除）；订阅更新、独立节点测试与 `192.168.88.0/24` 网段直连仍走主机网络。通过 CDC 的 `PROXY ... via=... src=...` 与 `DIRECT ... via=...` 核对板端出口与源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
 

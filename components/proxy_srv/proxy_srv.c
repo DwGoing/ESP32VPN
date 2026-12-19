@@ -94,7 +94,7 @@ proxy_state_t proxy_state(void)
     return result;
 }
 
-static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
+static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
 {
     int nfds = (client > upstream ? client : upstream) + 1;
     bool input = true;
@@ -136,6 +136,13 @@ static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const no
             if (s) record_bytes(0, (size_t)k);
         }
     }
+}
+
+static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
+{
+    stream_relay_attach(client, upstream, via_wifi);
+    bridge_loop(client, upstream, s, buf, node, via_wifi);
+    stream_relay_detach();
 }
 
 static bool resolve_target_ip(const char *host, bool via_wifi, geoip_ip_t *out)
@@ -293,14 +300,12 @@ static void host_monitor(void *arg)
 {
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!stream_probe_due()) continue;
-        // Probe only the selected node, never replay client-supplied DIRECT targets.
+        uint32_t token;
+        if (!stream_probe_due(&token)) continue;
         node_t node;
-        bool wifi;
-        if (config.current_node(&node, &wifi) && !wifi)
-            stream_probe_host(node.host, node.port);
-        else
-            stream_egress_reset(); // No node to probe. Retry on the next host dial.
+        bool wifi = false;
+        bool selected = config.current_node(&node, &wifi);
+        if (!wifi) stream_probe_paths(token, selected ? node.host : NULL, selected ? node.port : 0);
     }
 }
 

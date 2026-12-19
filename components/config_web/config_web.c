@@ -1012,6 +1012,11 @@ static esp_err_t status_data(httpd_req_t *r)
     cJSON_AddStringToObject(obj, "selected", selected < 0 ? "" : nodes->items[selected].name);
     const char *path = wifi_egress ? "wifi" : "host";
     cJSON_AddStringToObject(obj, "egress", path);
+    stream_egress_status_t route = stream_egress_status(wifi_egress);
+    cJSON_AddNumberToObject(obj, "host_rtt_ms", route.host_ms);
+    cJSON_AddNumberToObject(obj, "sta_rtt_ms", route.sta_ms);
+    cJSON_AddStringToObject(obj, "egress_active", route.via_wifi ? "wifi" : "host");
+    cJSON_AddStringToObject(obj, "egress_reason", route.reason);
     cJSON *be = cJSON_AddObjectToObject(obj, "boot_egress");
     cJSON_AddStringToObject(be, "state", boot_egress_action_str(boot_probe.state));
     cJSON_AddNumberToObject(be, "attempts", boot_probe.attempts);
@@ -1132,7 +1137,7 @@ static const char *choose_egress(const char *name)
         atomic_fetch_add(&egress_manual_gen, 1);
         if (wifi_egress != wifi) {
             wifi_egress = wifi;
-            stream_egress_reset();
+            stream_egress_reset(wifi);
         }
     }
     xSemaphoreGive(lock);
@@ -1155,7 +1160,7 @@ static void apply_boot_egress(bool wifi, uint32_t expected_gen,
         if (rc == ESP_OK) {
             if (wifi_egress != wifi) {
                 wifi_egress = wifi;
-                stream_egress_reset();
+                stream_egress_reset(wifi);
             }
             boot_probe.state = action;
             boot_probe.attempts = attempts;
