@@ -24,7 +24,7 @@ curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"name":"host"}'
 
 首次升级默认 `host`。只有 `host` 和 `wifi` 两个值。无效名称返回 422，保留原选择。每条新建的 PROXY 连接同时读取节点和出口，已连接的隧道保持原路径。STA 断开时仍可保存 `wifi`，此时隧道连接失败，重新连上 STA 或手动选择 `host` 后再试。两种模式下 USB、局域网服务和 AP 配网方式相同。
 
-Wi-Fi 模式下，节点主机名由 STA 的 DHCP DNS 解析（IPv4 A 记录，UDP），节点套接字绑定 STA。订阅更新、独立节点测试、DIRECT 和 SNTP 仍用主机网络。冷启动时需要正确时间的协议仍依赖校时。通过 CDC 的 `PROXY ... via=... src=...` 核对板端源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
+Wi-Fi 模式下，新建 PROXY 隧道、非 `192.168.88.0/24` 的 DIRECT 流量、GEOIP 域名解析及冷启动 SNTP 校时回退均走 STA（节点与业务域名由 STA 的 DHCP DNS 解析，IPv4 A 记录，UDP；冷启动若 `default_netif` 无公网，则经 STA 依次查询 `pool.ntp.org`、`ntp.aliyun.com`、`time.cloudflare.com`）。手动开启配置热点（`ap_manual=true`）且已保存 Wi-Fi 时，上电会以 APSTA 共存方式自动重连 STA（自动重试失败后锁存以免持续打扰，手动连接成功即清除）；订阅更新、独立节点测试与 `192.168.88.0/24` 网段直连仍走主机网络。通过 CDC 的 `PROXY ... via=... src=...` 与 `DIRECT ... via=...` 核对板端出口与源地址。同一节点的公网 IP 可能保持一致，ipify 可用于核对最终节点。
 
 ## USB 链路 DHCP（默认）
 
@@ -129,7 +129,7 @@ ping -c 3 192.168.88.1
 
 **手动静态回退（Fallback）**：若适配器未自动获取地址，在网络连接中找到 USB NCM 适配器，打开 IPv4 属性，手动填写 `192.168.88.2` 和 `255.255.255.0`，网关和 DNS 留空（手动地址优先于 DHCP offer）。
 
-**NAT 与 ICS 共存说明**：仅获得地址可访问本地网页，板子经主机出公网仍需转发。[ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会把共享适配器强制设为 `192.168.137.1` 并运行自己的 DHCP，导致 `192.168.88.1` 不可达；若遇到此情况，请关闭 ICS 并改用针对 `192.168.88.0/24` 的手动 NAT，或接受 `192.168.137.x`（与板子默认 `192.168.88.1` 静态地址不兼容）。
+**零 NAT 推荐出口（`egress=wifi`）**：Windows 10/11 桌面版不含 `netsh routing ip nat`；`New-NetNat` 在未启用 Hyper-V / Containers / VirtualMachinePlatform 时报 `0x80041010`（无效类），启用需重启且 Home 版无此功能；而 [ICS](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ics/shared-connections) 会把共享适配器强制设为 `192.168.137.1` 并运行自己的 DHCP，导致 `192.168.88.1` 不可达。因此 Windows 主机推荐直接让板子连接 2.4 GHz Wi-Fi 并将代理出口设为 `wifi`（主机仍通过 USB `192.168.88.1:1080` 免驱接入，无需在 Windows 配置 NAT 或在路由器加静态路由；冷启动自动以 APSTA 恢复 STA 并经 STA 完成 SNTP 校时）。若确需经主机转发（`egress=host`），请关闭 ICS 并自行配置针对 `192.168.88.0/24` 的 NAT（或接受 ICS 的 `192.168.137.x` 网段，与板子默认静态地址不兼容）。
 
 ## 使用与验证
 
@@ -139,7 +139,7 @@ ping -c 3 192.168.88.1
 
 ### 终端
 
-在独立的 zsh 或 bash 会话使用。以下函数会清除同名代理变量。需要原有环境时请另开终端。板端支持 HTTP CONNECT 和 SOCKS5。普通 HTTP 客户端如发送绝对路径 GET，请用 `curl --socks5-hostname 192.168.88.1:1080` 或显式启用 CONNECT 隧道。
+在独立的 zsh 或 bash 会话使用。以下函数会清除同名代理变量。需要原有环境时请另开终端。板端 `:1080` 原生支持 SOCKS5、HTTP CONNECT 与普通 HTTP 绝对路径代理请求（`GET`/`POST`/`HEAD` 等 `http://host[:port]/path`，首行原样重放至上游），可直接用于 Windows / macOS / Linux 系统代理。
 
 ```sh
 novpn() {

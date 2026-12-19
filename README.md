@@ -29,7 +29,7 @@
 - **Two ways to run** — USB gateway over NCM (powered and configured by the same
   cable, no Wi-Fi required) or standalone 2.4 GHz Wi-Fi STA with an onboard hotspot
   for configuration; LAN clients may use either.
-- **Proxy always on** — SOCKS5 and HTTP CONNECT on `:1080` (`192.168.88.1` over USB),
+- **Proxy always on** — SOCKS5, HTTP CONNECT and plain HTTP absolute-URI proxy on `:1080` (`192.168.88.1` over USB),
   pinned to core 1; UI task on core 0 with PSRAM relay stacks.
 - **Rule routing** — Clash-subset rules (`DOMAIN*`, `IP-CIDR*`, `DST-PORT`, `GEOIP`,
   `MATCH`, 256 in NVS), a global PROXY switch that bypasses them, and a CN-only
@@ -71,7 +71,7 @@ port). Re-enter download mode by holding BOOT and tapping RESET. Open
 ## Using the proxy
 
 ```sh
-export http_proxy=http://192.168.88.1:1080    # HTTP CONNECT
+export http_proxy=http://192.168.88.1:1080    # HTTP proxy (absolute-URI) & CONNECT
 export https_proxy=http://192.168.88.1:1080
 export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ```
@@ -107,7 +107,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 126 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 133 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
