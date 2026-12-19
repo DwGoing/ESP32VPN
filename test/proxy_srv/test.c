@@ -361,6 +361,126 @@ static void geoip_cache_lru_eviction(void)
     TEST_ASSERT_TRUE(ok);
 }
 
+static int request_fresh(const void *bytes, size_t n, proxy_target_t *out, char *rest, size_t rest_cap, ssize_t *rest_len)
+{
+    int sp[2];
+    TEST_ASSERT_EQUAL(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+    TEST_ASSERT_EQUAL((ssize_t)n, write(sp[0], bytes, n));
+    shutdown(sp[0], SHUT_WR);
+    int rc = proxy_handshake(sp[1], out);
+    if (rest && rest_cap) {
+        *rest_len = recv(sp[1], rest, rest_cap - 1, MSG_DONTWAIT);
+        if (*rest_len >= 0) rest[*rest_len] = 0;
+    }
+    close(sp[0]);
+    close(sp[1]);
+    return rc;
+}
+
+static void http_get_default_port_and_replay_preserves_headers(void)
+{
+    const char *line = "GET http://Example.org/a/b?x=1 HTTP/1.1\r\n";
+    const char *headers = "Host: Example.org\r\n\r\n";
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s%s", line, headers);
+    TEST_ASSERT_EQUAL(0, request(msg, strlen(msg)));
+    TEST_ASSERT_FALSE(target.socks);
+    TEST_ASSERT_TRUE(target.http_plain);
+    TEST_ASSERT_EQUAL_STRING("Example.org", target.host);
+    TEST_ASSERT_EQUAL(80, target.port);
+    TEST_ASSERT_EQUAL(15, target.length);
+    TEST_ASSERT_EQUAL_MEMORY("\003\013Example.org\000\120", target.address, 15);
+    TEST_ASSERT_EQUAL(strlen(line), target.replay_len);
+    TEST_ASSERT_EQUAL_MEMORY(line, target.replay, strlen(line));
+    char rest[64] = {0};
+    ssize_t n = recv(pair[1], rest, sizeof rest - 1, MSG_DONTWAIT);
+    TEST_ASSERT_EQUAL((ssize_t)strlen(headers), n);
+    TEST_ASSERT_EQUAL_STRING(headers, rest);
+}
+
+static void http_get_explicit_port_methods_and_no_path(void)
+{
+    proxy_target_t t;
+    char rest[64];
+    ssize_t rlen = 0;
+    const char *post_line = "POST http://192.168.88.2:8010/upload HTTP/1.0\r\n";
+    const char *post_rest = "Content-Length: 4\r\n\r\ntest";
+    char post_msg[128];
+    snprintf(post_msg, sizeof post_msg, "%s%s", post_line, post_rest);
+    TEST_ASSERT_EQUAL(0, request_fresh(post_msg, strlen(post_msg), &t, rest, sizeof rest, &rlen));
+    TEST_ASSERT_FALSE(t.socks);
+    TEST_ASSERT_TRUE(t.http_plain);
+    TEST_ASSERT_EQUAL_STRING("192.168.88.2", t.host);
+    TEST_ASSERT_EQUAL(8010, t.port);
+    TEST_ASSERT_EQUAL(7, t.length);
+    TEST_ASSERT_EQUAL(1, t.address[0]);
+    TEST_ASSERT_EQUAL_MEMORY("\300\250\130\002\037\112", t.address + 1, 6);
+    TEST_ASSERT_EQUAL(strlen(post_line), t.replay_len);
+    TEST_ASSERT_EQUAL_MEMORY(post_line, t.replay, strlen(post_line));
+    TEST_ASSERT_EQUAL((ssize_t)strlen(post_rest), rlen);
+    TEST_ASSERT_EQUAL_STRING(post_rest, rest);
+
+    const char *head_msg = "HEAD HTTP://Example.org HTTP/1.1\r\n\r\n";
+    TEST_ASSERT_EQUAL(0, request_fresh(head_msg, strlen(head_msg), &t, rest, sizeof rest, &rlen));
+    TEST_ASSERT_FALSE(t.socks);
+    TEST_ASSERT_TRUE(t.http_plain);
+    TEST_ASSERT_EQUAL_STRING("Example.org", t.host);
+    TEST_ASSERT_EQUAL(80, t.port);
+    TEST_ASSERT_EQUAL_MEMORY("HEAD HTTP://Example.org HTTP/1.1\r\n", t.replay, t.replay_len);
+    TEST_ASSERT_EQUAL(2, rlen);
+    TEST_ASSERT_EQUAL_STRING("\r\n", rest);
+}
+
+static void http_get_ipv6_literal(void)
+{
+    proxy_target_t t;
+    const char *m1 = "GET http://[2001:db8::1]/p HTTP/1.1\r\n\r\n";
+    TEST_ASSERT_EQUAL(0, request_fresh(m1, strlen(m1), &t, NULL, 0, NULL));
+    TEST_ASSERT_TRUE(t.http_plain);
+    TEST_ASSERT_EQUAL_STRING("2001:db8::1", t.host);
+    TEST_ASSERT_EQUAL(80, t.port);
+    TEST_ASSERT_EQUAL(19, t.length);
+    TEST_ASSERT_EQUAL(4, t.address[0]);
+
+    const char *m2 = "GET http://[2001:db8::1]:8080/p HTTP/1.1\r\n\r\n";
+    TEST_ASSERT_EQUAL(0, request_fresh(m2, strlen(m2), &t, NULL, 0, NULL));
+    TEST_ASSERT_TRUE(t.http_plain);
+    TEST_ASSERT_EQUAL_STRING("2001:db8::1", t.host);
+    TEST_ASSERT_EQUAL(8080, t.port);
+    TEST_ASSERT_EQUAL(19, t.length);
+    TEST_ASSERT_EQUAL(4, t.address[0]);
+}
+
+static void http_get_rejects_malformed_requests(void)
+{
+    static const char *const bad[] = {
+        "GET /a HTTP/1.1\r\n\r\n",
+        "GET https://a.b/ HTTP/1.1\r\n\r\n",
+        "get http://a.b/ HTTP/1.1\r\n\r\n",
+        "GET http://a.b/ HTTP/2.0\r\n\r\n",
+        "GET http:/// HTTP/1.1\r\n\r\n",
+        "GET http://a.b:0/ HTTP/1.1\r\n\r\n",
+        "GET http://a.b:65536/ HTTP/1.1\r\n\r\n",
+        "GET http://a.b:/ HTTP/1.1\r\n\r\n",
+        "GET http://u@a.b/ HTTP/1.1\r\n\r\n",
+        "GET http://a\\b/ HTTP/1.1\r\n\r\n",
+        "GET http://[a.b]/ HTTP/1.1\r\n\r\n",
+        "GET http://a b/ HTTP/1.1\r\n\r\n",
+    };
+    proxy_target_t t;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        TEST_ASSERT_NOT_EQUAL(0, request_fresh(bad[i], strlen(bad[i]), &t, NULL, 0, NULL));
+    }
+    const char nul_req[] = "GET http://a\0b/ HTTP/1.1\r\n\r\n";
+    TEST_ASSERT_NOT_EQUAL(0, request_fresh(nul_req, sizeof nul_req - 1, &t, NULL, 0, NULL));
+
+    char huge[PROXY_REPLAY_MAX + 64];
+    memcpy(huge, "GET http://a.b/", 15);
+    memset(huge + 15, 'x', PROXY_REPLAY_MAX);
+    memcpy(huge + 15 + PROXY_REPLAY_MAX, " HTTP/1.1\r\n\r\n", 13);
+    TEST_ASSERT_NOT_EQUAL(0, request_fresh(huge, 15 + PROXY_REPLAY_MAX + 13, &t, NULL, 0, NULL));
+}
+
 static void direct_via_wifi_keeps_usb_subnet_local(void)
 {
     TEST_ASSERT_FALSE(proxy_direct_via_wifi(false, "example.com"));
@@ -392,6 +512,10 @@ int main(void)
     RUN_TEST(geoip_out_falls_through_to_proxy);
     RUN_TEST(geoip_dns_failure_negative_cache);
     RUN_TEST(geoip_cache_lru_eviction);
+    RUN_TEST(http_get_default_port_and_replay_preserves_headers);
+    RUN_TEST(http_get_explicit_port_methods_and_no_path);
+    RUN_TEST(http_get_ipv6_literal);
+    RUN_TEST(http_get_rejects_malformed_requests);
     RUN_TEST(direct_via_wifi_keeps_usb_subnet_local);
     return UNITY_END();
 }
