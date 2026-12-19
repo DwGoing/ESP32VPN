@@ -1115,7 +1115,10 @@ static const char *choose_egress(const char *name)
     xSemaphoreTake(lock, portMAX_DELAY);
     esp_err_t result = nvs_set_str(store, "egress", name);
     if (result == ESP_OK) result = nvs_commit(store);
-    if (result == ESP_OK) wifi_egress = wifi;
+    if (result == ESP_OK && wifi_egress != wifi) {
+        wifi_egress = wifi;
+        stream_egress_reset();
+    }
     xSemaphoreGive(lock);
     return result == ESP_OK ? NULL : "保存代理出口失败";
 }

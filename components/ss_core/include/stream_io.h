@@ -6,8 +6,13 @@
 // Absolute monotonic deadline, local to the probing task. Zero restores relay defaults.
 void stream_deadline(int64_t deadline_us);
 #ifdef ESP_PLATFORM
-// Task-local. Only relay workers opt in, and only around tunnel_open().
-void stream_use_wifi(bool enable);
+// Task-local scope for a relay dial or GEOIP lookup. End returns the actual path.
+void stream_relay_begin(bool wifi, bool usb_local);
+bool stream_relay_end(void);
+bool stream_prefer_wifi(bool wifi);
+void stream_egress_reset(void);
+bool stream_probe_due(void);
+void stream_probe_host(const char *host, uint16_t port);
 bool stream_resolve_v4(const char *host, uint8_t out_ip[4], int timeout_ms);
 bool stream_sta_sync_time(void);
 #endif

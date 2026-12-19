@@ -9,6 +9,7 @@
 #ifdef ESP_PLATFORM
 #include "usb_gadget.h"
 #include "sta_dns.h"
+#include "egress.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include <arpa/inet.h>
@@ -26,8 +27,53 @@
 static uint32_t sta_lookup(esp_netif_t *sta, const char *host);
 
 static _Thread_local int64_t deadline;
-static _Thread_local bool via_wifi;
-void stream_use_wifi(bool enable) { via_wifi = enable; }
+static _Thread_local egress_path_t path;
+static _Thread_local uint32_t generation;
+static portMUX_TYPE egress_lock = portMUX_INITIALIZER_UNLOCKED;
+static egress_state_t egress;
+
+static egress_state_t snapshot(void)
+{
+    portENTER_CRITICAL(&egress_lock);
+    egress_state_t s = egress;
+    portEXIT_CRITICAL(&egress_lock);
+    return s;
+}
+
+static bool sta_ready(void)
+{
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+    return sta && esp_netif_is_netif_up(sta) &&
+           esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr;
+}
+
+void stream_relay_begin(bool wifi, bool usb_local)
+{
+    egress_state_t s = snapshot();
+    generation = s.generation;
+    path = egress_path(s, wifi, usb_local, !wifi && !usb_local && sta_ready());
+}
+
+bool stream_relay_end(void)
+{
+    bool wifi = path == STA_ONLY;
+    path = USB_ONLY;
+    return wifi;
+}
+
+bool stream_prefer_wifi(bool wifi)
+{
+    return wifi || (snapshot().probe_at && sta_ready());
+}
+
+void stream_egress_reset(void)
+{
+    portENTER_CRITICAL(&egress_lock);
+    egress = egress_reset(egress);
+    portEXIT_CRITICAL(&egress_lock);
+}
+
 void stream_deadline(int64_t us) { deadline = us; }
 
 // DNS may complete after the budget expires. The TCP/IP callback owns a reference
@@ -95,14 +141,14 @@ bool stream_resolve_v4(const char *host, uint8_t out_ip[4], int timeout_ms)
         memcpy(out_ip, &numeric.s_addr, 4);
         return true;
     }
-    if (via_wifi) {
+    uint32_t ip = 0;
+    if (path != STA_ONLY)
+        ip = lookup_until(host, esp_timer_get_time() + (int64_t)timeout_ms * 1000);
+    if (!ip && path != USB_ONLY) {
+        path = STA_ONLY;
         esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        uint32_t ip = sta ? sta_lookup(sta, host) : 0;
-        if (!ip) return false;
-        memcpy(out_ip, &ip, 4);
-        return true;
+        ip = sta ? sta_lookup(sta, host) : 0;
     }
-    uint32_t ip = lookup_until(host, esp_timer_get_time() + (int64_t)timeout_ms * 1000);
     if (!ip) return false;
     memcpy(out_ip, &ip, 4);
     return true;
@@ -152,12 +198,19 @@ static uint32_t sta_lookup(esp_netif_t *sta, const char *host)
         if (!len) return 0;
         int fd = uplink_socket(sta, SOCK_DGRAM);
         if (fd < 0) return 0;
-        struct timeval timeout = {.tv_sec = 2};
+        // A lost first UDP packet should not abort the relay. Re-send once
+        // on timeout within the same two-second budget for this resolver.
+        struct timeval timeout = {.tv_sec = 1};
         ssize_t n = -1;
         if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
-            !connect(fd, (struct sockaddr *)&server, sizeof server) &&
-            send(fd, query, len, 0) == (ssize_t)len)
-            n = recv(fd, reply, sizeof reply, 0);
+            !connect(fd, (struct sockaddr *)&server, sizeof server)) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (send(fd, query, len, 0) != (ssize_t)len) break;
+                n = recv(fd, reply, sizeof reply, 0);
+                if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
+                if (!attempt) ESP_LOGD("egress", "retry STA DNS");
+            }
+        }
         close(fd);
         uint32_t ip = n > 0 ? sta_dns_answer(query, len, reply, n) : 0;
         if (ip) return ip;
@@ -225,6 +278,36 @@ static int timed_dial(const char *host, uint16_t port)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return fd;
 }
+
+static int try_host(const char *host, uint16_t port)
+{
+    deadline = esp_timer_get_time() + 2500000;
+    int fd = timed_dial(host, port);
+    deadline = 0;
+    return fd;
+}
+
+bool stream_probe_due(void)
+{
+    return egress_due(snapshot(), esp_timer_get_time());
+}
+
+// Dedicated probe task only. No application data or tunnel credentials.
+void stream_probe_host(const char *host, uint16_t port)
+{
+    egress_state_t s = snapshot();
+    if (!egress_due(s, esp_timer_get_time())) return;
+    int fd = try_host(host, port);
+    if (fd >= 0) close(fd);
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&egress_lock);
+    bool current = egress.generation == s.generation;
+    egress = egress_probed(egress, s.generation, fd >= 0, now);
+    portEXIT_CRITICAL(&egress_lock);
+    if (!current) return;
+    if (fd >= 0 && s.confirming) ESP_LOGI("egress", "host recovered via=USB_NCM");
+    else if (fd >= 0) ESP_LOGI("egress", "host probe OK, confirming");
+}
 #else
 void stream_deadline(int64_t us) { (void)us; }
 static int wait_ready(int fd, int writing) { (void)fd; (void)writing; return 0; }
@@ -239,14 +322,19 @@ ssize_t stream_send(int fd, const void *data, size_t size)
     return wait_ready(fd, 1) ? -1 : send(fd, data, size, 0);
 }
 
-static int connect_stream(int fd, const struct sockaddr *addr, socklen_t len)
+static void relay_options(int fd)
 {
-    if (fd < 0) return -1;
     struct timeval t = {.tv_sec = 12};
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+static int connect_stream(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (fd < 0) return -1;
+    relay_options(fd);
     if (!connect(fd, addr, len)) return fd;
     close(fd);
     return -1;
@@ -256,13 +344,38 @@ int stream_dial(const char *host, uint16_t port)
 {
 #ifdef ESP_PLATFORM
     if (deadline) return timed_dial(host, port);
-    if (via_wifi) {
+    bool retry = path == HOST_FIRST;
+    if (retry) {
+        int fd = try_host(host, port);
+        if (fd >= 0) {
+            // timed_dial leaves independent probes nonblocking. Relays need
+            // blocking sockets with the usual timeouts before any handshake.
+            if (fcntl(fd, F_SETFL, 0) < 0) { close(fd); return -1; }
+            relay_options(fd);
+            return fd;
+        }
+        path = STA_ONLY;
+    }
+    if (path == STA_ONLY) {
         esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
         if (!sta) { errno = ENETDOWN; return -1; }
         struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
                                    .sin_addr.s_addr = sta_lookup(sta, host)};
-        if (!addr.sin_addr.s_addr) return -1;
-        return connect_stream(uplink_socket(sta, SOCK_STREAM), (struct sockaddr *)&addr, sizeof addr);
+        if (!addr.sin_addr.s_addr) {
+            if (retry) ESP_LOGW("egress", "fallback STA DNS failed");
+            return -1;
+        }
+        int fd = connect_stream(uplink_socket(sta, SOCK_STREAM), (struct sockaddr *)&addr, sizeof addr);
+        if (retry) {
+            int64_t now = esp_timer_get_time();
+            portENTER_CRITICAL(&egress_lock);
+            bool current = egress.generation == generation;
+            egress = egress_fallback(egress, generation, fd >= 0, now);
+            portEXIT_CRITICAL(&egress_lock);
+            if (fd < 0) ESP_LOGW("egress", "fallback STA connect failed");
+            else if (current) ESP_LOGI("egress", "host dial failed, fallback via=WIFI_STA");
+        }
+        return fd;
     }
 #endif
     char service[6];

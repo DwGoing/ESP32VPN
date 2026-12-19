@@ -70,7 +70,7 @@ export https_proxy=http://192.168.88.1:1080
 export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ```
 
-出口选择器(主机网络 / 板子自身 Wi-Fi)存 NVS,只影响新建隧道。
+板子已配置可用节点且能连上保存的 2.4 GHz Wi-Fi 时，换电脑只需设置代理。默认 `host` 优先走 USB，拨号失败自动经 STA 兜底，两次探测成功后切回 USB。`wifi` 固定用 STA。NVS 保留所选模式，已建立连接保持原路径。
 
 ## 网页控制台
 
@@ -100,7 +100,7 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,133 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,137 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 
