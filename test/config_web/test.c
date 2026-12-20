@@ -434,6 +434,193 @@ static void geoip_post_success_and_fallback_preserve(void)
 }
 
 typedef struct {
+    uint8_t *data;
+    size_t len;
+    int load_calls;
+    int save_calls;
+    int clear_calls;
+    bool save_fail;
+} mock_geoip_backup_t;
+
+static bool mock_backup_load(uint8_t **buf_out, size_t *len_out, void *ctx)
+{
+    mock_geoip_backup_t *b = ctx;
+    b->load_calls++;
+    if (!b->data || !b->len) return false;
+    uint8_t *copy = malloc(b->len);
+    TEST_ASSERT_NOT_NULL(copy);
+    memcpy(copy, b->data, b->len);
+    *buf_out = copy;
+    *len_out = b->len;
+    return true;
+}
+
+static bool mock_backup_save(const uint8_t *buf, size_t len, void *ctx)
+{
+    mock_geoip_backup_t *b = ctx;
+    b->save_calls++;
+    if (b->save_fail) return false;
+    uint8_t *copy = malloc(len);
+    TEST_ASSERT_NOT_NULL(copy);
+    memcpy(copy, buf, len);
+    free(b->data);
+    b->data = copy;
+    b->len = len;
+    return true;
+}
+
+static void mock_backup_clear(void *ctx)
+{
+    mock_geoip_backup_t *b = ctx;
+    b->clear_calls++;
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+}
+
+static void geoip_overlay_recovers_from_embedded_when_missing_or_corrupt(void)
+{
+    char tmpl[] = "/tmp/geoip_rec_XXXXXX";
+    int fd = mkstemp(tmpl);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+    close(fd);
+    remove(tmpl);
+
+    mock_geoip_backup_t bk = {0};
+    geoip_db_t db = {0};
+    geoip_recover_result_t res = GEOIP_RECOVER_EMBEDDED_FALLBACK;
+
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(tmpl, NULL, NULL, &db, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_FROM_EMBEDDED, res);
+    TEST_ASSERT_EQUAL_STRING("embedded", geoip_recover_result_str(res));
+    TEST_ASSERT_TRUE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+    TEST_ASSERT_TRUE(geoip_blob_valid_path(tmpl));
+    geoip_free(&db);
+
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(tmpl, mock_backup_load, &bk, &db, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_EXISTING, res);
+    TEST_ASSERT_EQUAL_STRING("existing", geoip_recover_result_str(res));
+    TEST_ASSERT_EQUAL(0, bk.load_calls);
+    TEST_ASSERT_TRUE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+    geoip_free(&db);
+
+    FILE *f = fopen(tmpl, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    const uint8_t junk[20] = {0xde, 0xad, 0xbe, 0xef, 1, 0, 0, 0, 0, 0, 0, 0};
+    TEST_ASSERT_EQUAL(sizeof junk, fwrite(junk, 1, sizeof junk, f));
+    fclose(f);
+
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(tmpl, mock_backup_load, &bk, &db, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_FROM_EMBEDDED, res);
+    TEST_ASSERT_TRUE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+    TEST_ASSERT_TRUE(geoip_blob_valid_path(tmpl));
+    geoip_free(&db);
+    remove(tmpl);
+}
+
+static void geoip_overlay_recovers_custom_db_from_backup_across_storage_reset(void)
+{
+    char tmpl[] = "/tmp/geoip_bk_XXXXXX";
+    int fd = mkstemp(tmpl);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+    close(fd);
+    remove(tmpl);
+
+    mock_geoip_ctx_t ctx = {.save_ok = true, .fetch_text = "203.0.113.0/24\n2400:3200::/32\n"};
+    const char *err = geoip_update_run_ex("http://192.168.88.2:9000/test.txt",
+                                          GEOIP_DEFAULT_URL, true, tmpl,
+                                          mock_fetch, mock_save_url, mock_swap, &ctx);
+    TEST_ASSERT_NULL(err);
+    TEST_ASSERT_EQUAL_STRING("http://192.168.88.2:9000/test.txt", ctx.last_fetch_url);
+    TEST_ASSERT_EQUAL_STRING(GEOIP_DEFAULT_URL, ctx.last_saved_url);
+
+    mock_geoip_backup_t bk = {0};
+    TEST_ASSERT_TRUE(geoip_overlay_backup_persist(&ctx.active, 256 * 1024,
+                                                  mock_backup_save, mock_backup_clear, &bk));
+    TEST_ASSERT_EQUAL(1, bk.save_calls);
+    TEST_ASSERT_EQUAL(0, bk.clear_calls);
+    geoip_free(&ctx.active);
+
+    /* Simulate storage.bin reset wiping /www/geoip.blob */
+    remove(tmpl);
+    TEST_ASSERT_FALSE(geoip_blob_valid_path(tmpl));
+
+    geoip_db_t recovered = {0};
+    geoip_recover_result_t res = GEOIP_RECOVER_EMBEDDED_FALLBACK;
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(tmpl, mock_backup_load, &bk, &recovered, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_FROM_BACKUP, res);
+    TEST_ASSERT_EQUAL_STRING("backup", geoip_recover_result_str(res));
+    TEST_ASSERT_TRUE(recovered.from_file);
+    TEST_ASSERT_EQUAL_UINT32(1, recovered.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1, recovered.v6_count);
+
+    geoip_ip_t custom4 = {.len = 4};
+    geoip_ip_t cn4 = {.len = 4};
+    geoip_ip_t custom6 = {.len = 16};
+    TEST_ASSERT_EQUAL(1, inet_pton(AF_INET, "203.0.113.5", custom4.bytes));
+    TEST_ASSERT_EQUAL(1, inet_pton(AF_INET, "114.114.114.114", cn4.bytes));
+    TEST_ASSERT_EQUAL(1, inet_pton(AF_INET6, "2400:3200::1", custom6.bytes));
+    TEST_ASSERT_TRUE(geoip_lookup(&recovered, &custom4));
+    TEST_ASSERT_TRUE(geoip_lookup(&recovered, &custom6));
+    TEST_ASSERT_FALSE(geoip_lookup(&recovered, &cn4));
+    geoip_free(&recovered);
+
+    /* Corrupt backup falls through to embedded materialization */
+    remove(tmpl);
+    bk.data[0] ^= 0xff;
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(tmpl, mock_backup_load, &bk, &recovered, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_FROM_EMBEDDED, res);
+    TEST_ASSERT_TRUE(recovered.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, recovered.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, recovered.v6_count);
+    geoip_free(&recovered);
+
+    free(bk.data);
+    remove(tmpl);
+}
+
+static void geoip_overlay_fallback_when_littlefs_unwritable(void)
+{
+    const char *bad_path = "/nonexistent_geoip_dir_xyz/geoip.blob";
+    geoip_db_t db = {0};
+    geoip_recover_result_t res = GEOIP_RECOVER_EXISTING;
+
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(bad_path, NULL, NULL, &db, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_EMBEDDED_FALLBACK, res);
+    TEST_ASSERT_EQUAL_STRING("embedded_fallback", geoip_recover_result_str(res));
+    TEST_ASSERT_FALSE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+    geoip_free(&db);
+
+    const char *custom_txt = "203.0.113.0/24\n";
+    geoip_db_t custom = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(custom_txt, strlen(custom_txt), &custom));
+    mock_geoip_backup_t bk = {0};
+    TEST_ASSERT_TRUE(geoip_overlay_backup_persist(&custom, 1024,
+                                                  mock_backup_save, mock_backup_clear, &bk));
+    geoip_free(&custom);
+
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_overlay_recover(bad_path, mock_backup_load, &bk, &db, &res));
+    TEST_ASSERT_EQUAL(GEOIP_RECOVER_BACKUP_MEM_ONLY, res);
+    TEST_ASSERT_EQUAL_STRING("backup_mem", geoip_recover_result_str(res));
+    TEST_ASSERT_FALSE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(1, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(0, db.v6_count);
+    geoip_ip_t ip = {.len = 4};
+    TEST_ASSERT_EQUAL(1, inet_pton(AF_INET, "203.0.113.5", ip.bytes));
+    TEST_ASSERT_TRUE(geoip_lookup(&db, &ip));
+    geoip_free(&db);
+    free(bk.data);
+}
+
+typedef struct {
     async_task_fn fn;
     void *arg;
 } host_thread_arg_t;
@@ -474,6 +661,8 @@ typedef struct {
     char last_sub_url[1025];
     bool last_keep_url;
     char last_geoip_url[1025];
+    bool last_geoip_keep_url;
+    int geoip_ex_calls;
     int active_workers;
     int max_active_workers;
     pthread_t threads[8];
@@ -1004,6 +1193,61 @@ static void boot_egress_dead_usb_link_cannot_pass_and_falls_to_wifi(void)
     TEST_ASSERT_EQUAL_INT64(0, d3.next_retry_ms);
 }
 
+static const char *mock_async_run_geoip_ex(const char *url, bool keep_url, void *raw)
+{
+    mock_async_ctx_t *m = raw;
+    pthread_mutex_lock(&m->mu);
+    m->geoip_ex_calls++;
+    snprintf(m->last_geoip_url, sizeof m->last_geoip_url, "%s", url);
+    m->last_geoip_keep_url = keep_url;
+    int delay = m->geoip_delay_ms;
+    const char *err = m->geoip_err;
+    pthread_mutex_unlock(&m->mu);
+
+    sleep_ms(delay);
+    return err;
+}
+
+static void geoip_backup_persist_cap_and_failure_clears_stale(void)
+{
+    const char *txt = "203.0.113.0/24\n";
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_parse_text(txt, strlen(txt), &db));
+    TEST_ASSERT_EQUAL_UINT(20, geoip_blob_size(&db));
+
+    mock_geoip_backup_t bk = {0};
+    TEST_ASSERT_TRUE(geoip_overlay_backup_persist(&db, 20, mock_backup_save, mock_backup_clear, &bk));
+    TEST_ASSERT_EQUAL(1, bk.save_calls);
+    TEST_ASSERT_EQUAL(0, bk.clear_calls);
+    TEST_ASSERT_NOT_NULL(bk.data);
+
+    TEST_ASSERT_FALSE(geoip_overlay_backup_persist(&db, 19, mock_backup_save, mock_backup_clear, &bk));
+    TEST_ASSERT_EQUAL(1, bk.save_calls);
+    TEST_ASSERT_EQUAL(1, bk.clear_calls);
+    TEST_ASSERT_NULL(bk.data);
+
+    bk.save_fail = true;
+    TEST_ASSERT_FALSE(geoip_overlay_backup_persist(&db, 1024, mock_backup_save, mock_backup_clear, &bk));
+    TEST_ASSERT_EQUAL(2, bk.save_calls);
+    TEST_ASSERT_EQUAL(2, bk.clear_calls);
+    geoip_free(&db);
+
+    mock_async_ctx_t m;
+    async_ops_t ops;
+    mock_async_init(&m, &ops);
+    ops.hooks.run_geoip_ex = mock_async_run_geoip_ex;
+    async_start_result_t r = async_ops_start_geoip_ex(&ops, "http://192.168.88.2:9000/cn.txt",
+                                                      GEOIP_DEFAULT_URL, true);
+    TEST_ASSERT_EQUAL(202, r.http_status);
+    async_dl_status_t st = wait_dl_idle_or_failed(&ops);
+    TEST_ASSERT_EQUAL(ASYNC_DL_IDLE, st.state);
+    TEST_ASSERT_EQUAL(1, m.geoip_ex_calls);
+    TEST_ASSERT_EQUAL(0, m.geoip_calls);
+    TEST_ASSERT_EQUAL_STRING("http://192.168.88.2:9000/cn.txt", m.last_geoip_url);
+    TEST_ASSERT_TRUE(m.last_geoip_keep_url);
+    mock_async_cleanup(&m);
+}
+
 static void local_portal_request_line_normalizes_absolute_and_origin(void)
 {
     local_portal_req_t req;
@@ -1292,6 +1536,10 @@ int main(void)
     RUN_TEST(no_fake_ipv6);
     RUN_TEST(geoip_url_default_and_validation);
     RUN_TEST(geoip_post_success_and_fallback_preserve);
+    RUN_TEST(geoip_overlay_recovers_from_embedded_when_missing_or_corrupt);
+    RUN_TEST(geoip_overlay_recovers_custom_db_from_backup_across_storage_reset);
+    RUN_TEST(geoip_overlay_fallback_when_littlefs_unwritable);
+    RUN_TEST(geoip_backup_persist_cap_and_failure_clears_stale);
     RUN_TEST(async_wifi_returns_immediately_and_converges_idle);
     RUN_TEST(async_wifi_failure_validation_and_cancel);
     RUN_TEST(async_sub_returns_immediately_and_converges);

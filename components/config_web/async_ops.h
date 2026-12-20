@@ -54,6 +54,7 @@ typedef struct {
     const char *(*run_sub)(const char *url, bool keep_url, void *ctx);
     const char *(*run_geoip)(const char *url, void *ctx);
     void (*on_dl_done)(async_dl_kind_t kind, const char *error, void *ctx);
+    const char *(*run_geoip_ex)(const char *url, bool keep_url, void *ctx);
 } async_ops_hooks_t;
 
 typedef struct {
@@ -80,5 +81,7 @@ async_start_result_t async_ops_start_wifi(async_ops_t *ops, const char *ssid,
                                           const char *password, bool from_saved);
 async_start_result_t async_ops_start_sub(async_ops_t *ops, const char *req_url,
                                          const char *current_url, bool keep_url);
+async_start_result_t async_ops_start_geoip_ex(async_ops_t *ops, const char *req_url,
+                                              const char *current_url, bool keep_url);
 async_start_result_t async_ops_start_geoip(async_ops_t *ops, const char *req_url,
                                            const char *current_url);
