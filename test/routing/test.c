@@ -257,6 +257,14 @@ static void no_geoip_safe_null(void)
     geoip_free(&db);
 }
 
+static void action_names(void)
+{
+    TEST_ASSERT_EQUAL(0, ROUTE_PROXY);
+    TEST_ASSERT_EQUAL(1, ROUTE_DIRECT);
+    TEST_ASSERT_EQUAL_STRING("PROXY", routing_action_name(ROUTE_PROXY));
+    TEST_ASSERT_EQUAL_STRING("DIRECT", routing_action_name(ROUTE_DIRECT));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -277,5 +285,6 @@ int main(void)
     RUN_TEST(eval_geoip_v6_literal);
     RUN_TEST(has_geoip);
     RUN_TEST(no_geoip_safe_null);
+    RUN_TEST(action_names);
     return UNITY_END();
 }

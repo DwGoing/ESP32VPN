@@ -23,3 +23,12 @@
 ## 结论
 
 固件面全绿;红项定位到节点质量 + curl 解析语义,记 backlog(换节点复测一行)。
+
+## 复核修订(2026-12-20)
+
+后续定位推翻上述「D07 对 google TLS 质量差」判断:
+
+- `routing.h` 中 `ROUTE_PROXY == 0`、`ROUTE_DIRECT == 1`,原 `route: decide` 日志 `action=%d` 被读反。
+- 板上实际为 203 条域名规则(0 `GEOIP`、0 `MATCH`,`final_action=DIRECT`),`socks5h://` / `http://` 命中域名规则走 `action=PROXY`(经 D07 成功),而 `socks5://` 本机解析送入污染 IP/IPv4 字面量落回 `action=DIRECT`(绕开 D07 撞墙)。
+- `gproxy=true` 下 D07 对真实 Google IP(`142.251.152.119`)、Cloudflare(`172.66.0.218`)、`1.1.1.1` 与 `8.8.8.8` 均正常通过(详见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md))。
+- 固件已将 `route: decide` 改为 `action=PROXY|DIRECT`(`routing_action_name`),并在 `proxy_up` 2 s tick 增加 `cr`/`mss` 观测字段;最终镜像已复验 `F1`–`F7` 全绿。

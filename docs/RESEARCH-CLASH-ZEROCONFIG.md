@@ -45,8 +45,8 @@
 - [x] [高时延上传与乱序注入复测](PLAN-RESIDUAL-RETEST.md)已对照 65536 B 与 5760 B，并保留全局 5760 B。未复现公网 95% 长缺口。
 - [ ] [Edge 退出后的一次非预期重启](PLAN-RESIDUAL-RETEST.md)未取得 reset reason（过滤后的串口捕获止于复位行之前，panic/watchdog/brownout 不可辨）；4 次 Edge 重复 310/310 online、无再重启。
 - [x] USB 链路帽(12 Mbps 标称 FS、有效 ~5-6 Mbps)→ **测量关案**(2026-12-20 item 124 三腿互证:lx 两跳算术 2.71×2=5.42、vx 4.9≈90%、par 5.9 顶墙;relay/Wi-Fi/节点非绑定;hx 17.3 = 有线绕开 USB 对照)
-- [ ] socks5 字面量路径 google/chatgpt TLS 经节点 D07(rtts 345ms)挂死 rc97 = 节点质量项;换节点(`/api/select`)复测或接受 → 见 ACCEPTANCE-WINDOWS-COVERAGE.md
-- [ ] 上传方向恒速 ~0.8 Mbps+尾败:tick 日志定位 = 上游 ACK 时钟节流(在途 ~20 KB/RTT;桥/.client 窗/信用/隧道均排除);修复候选 LWIP_TCP_WND/MSS clamp 或接受为产品帽 → 见 SPEED-ITEM-124.md
+- [x] socks5 字面量路径 google/chatgpt TLS 经节点 D07(rtts 345ms)挂死 rc97 → **已定位关案**(2026-12-20):`ROUTE_PROXY=0`/`ROUTE_DIRECT=1` 原日志 `action=%d` 误读;板上 203 条域名规则无 GEOIP/MATCH,`socks5://` 本机解析送污染 IP/字面量落 `DIRECT` 撞墙,D07 经 `socks5h://`/`http://` 及 `gproxy=true` 真实 Google IP(`142.251.152.119`)均 302 正常;已改 `action=%s`(`routing_action_name`),不做盲目逐请求换节点重试 → 见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md)
+- [x] 上传方向恒速 ~0.8 Mbps+尾败 → **测量关案,保留基线**(2026-12-20):低 RTT D07 代理上传实达 3.16–4.19 Mbps(旧测 `gproxy=false` 走了高 RTT DIRECT CF);高 RTT 限速源于 `SND_BUF=5760` 锁死 `TCP_SND_QUEUELEN=16`(12×MSS≈17 KB/RTT),`refused_data`(`cr=1`)源于 `WND 524 KB > RECVMBOX 128×1440`;单旋钮 `B1`(`WND=131072`)清零 `cr=1` 但伤 A01 95% 乱序,`B2`(`SND_BUF=23040`)抬 DIRECT 却降 PROXY 且冲 PR #9 冷启动,故保留 `524288/5760/4/128` 为产品帽并留 `cr`/`mss` tick → 见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md)
 
 ## 来源
 ProxyHive《System proxy vs TUN mode vs per-app rules》;Clash Verge 指南《System Proxy vs TUN Mode》;clashpark《Clash 的 TUN 模式》(协议栈 system/gvisor/mixed/mips、auto-route/strict-route);metacubex wiki TUN 页(per-platform 实现与权限表);sing-box internals《Outbound Groups: Selector and URLTest》《TUN listener L3》;Clash 组语义文章群(url-test/fallback/load-balance、halving MA、tolerance、no-failback)。

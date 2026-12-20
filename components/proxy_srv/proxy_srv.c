@@ -182,20 +182,21 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
         if (client_rd > 0 && esp_timer_get_time() - last_up_log >= 2000000) {
             last_up_log = esp_timer_get_time();
             size_t cw = 0, usb_snd = 0;
-            uint16_t sq = 0;
+            int cr = 0;
+            uint16_t sq = 0, umss = 0;
             struct lwip_sock *csock = lwip_socket_dbg_get_socket(client);
             if (csock && csock->conn) {
                 struct tcp_pcb *cp = csock->conn->pcb.tcp;
-                if (cp) cw = cp->rcv_wnd;
+                if (cp) { cw = cp->rcv_wnd; cr = cp->refused_data != NULL ? 1 : 0; }
             }
             struct lwip_sock *usock = lwip_socket_dbg_get_socket(upstream);
             if (usock && usock->conn) {
                 struct tcp_pcb *up = usock->conn->pcb.tcp;
-                if (up) { usb_snd = up->snd_buf; sq = up->snd_queuelen; }
+                if (up) { usb_snd = up->snd_buf; sq = up->snd_queuelen; umss = up->mss; }
             }
-            ESP_LOGI("proxy_up", "tick up=%u rd=%u wr=%u sel=%u cw=%u us=%u sq=%u err=%d",
+            ESP_LOGI("proxy_up", "tick up=%u rd=%u wr=%u sel=%u cw=%u cr=%d us=%u sq=%u mss=%u err=%d",
                      (unsigned)uploaded, (unsigned)client_rd, (unsigned)up_wr, sel_n,
-                     (unsigned)cw, (unsigned)usb_snd, sq, errno);
+                     (unsigned)cw, cr, (unsigned)usb_snd, sq, umss, errno);
         }
     }
 }
@@ -327,8 +328,9 @@ static void serve(int fd, uint8_t *buf)
         }
         if (config.rules_lock) xSemaphoreGive(config.rules_lock);
     }
-    ESP_LOGI("route", "decide host=%s socks=%d have=%d ip=%s action=%d",
-             target.host, (int)target.socks, (int)have_ip_dbg, ip_dbg_s, (int)action);
+    ESP_LOGI("route", "decide host=%s socks=%d have=%d ip=%s action=%s",
+             target.host, (int)target.socks, (int)have_ip_dbg, ip_dbg_s,
+             routing_action_name(action));
     if (action == ROUTE_DIRECT) {
         node_t unused;
         bool wifi_egress = false;
