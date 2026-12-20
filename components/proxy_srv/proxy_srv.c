@@ -295,6 +295,9 @@ static void serve(int fd, uint8_t *buf)
     proxy_lan_t local = proxy_lan_path(target.host, lan.ip.addr, lan.netmask.addr);
     bool need_geoip = false;
     routing_action_t action = ROUTE_DIRECT;
+    bool have_ip_dbg = false;
+    geoip_ip_t ip_dbg = {{0}};
+    char ip_dbg_s[16] = "-";
     if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
     if (local != PROXY_LAN_NONE) {
         action = ROUTE_DIRECT;
@@ -312,6 +315,9 @@ static void serve(int fd, uint8_t *buf)
         config.current_node(&unused, &via_wifi);
         geoip_ip_t ip = {0};
         bool have_ip = resolve_target_ip(target.host, via_wifi, &ip);
+        have_ip_dbg = have_ip;
+        ip_dbg = ip;
+        if (have_ip) inet_ntop(AF_INET, ip.bytes, ip_dbg_s, sizeof ip_dbg_s);
         if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
         if (config.gproxy && *config.gproxy) {
             action = ROUTE_PROXY;
@@ -321,6 +327,8 @@ static void serve(int fd, uint8_t *buf)
         }
         if (config.rules_lock) xSemaphoreGive(config.rules_lock);
     }
+    ESP_LOGI("route", "decide host=%s socks=%d have=%d ip=%s action=%d",
+             target.host, (int)target.socks, (int)have_ip_dbg, ip_dbg_s, (int)action);
     if (action == ROUTE_DIRECT) {
         node_t unused;
         bool wifi_egress = false;
