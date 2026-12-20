@@ -43,6 +43,7 @@
 - [ ] 路由器静态路由变体的实测(需路由器管理员权限)。
 - [ ] 冷启动残留:浏览器退出后 proxy 偶短时 failed(终态 online)复现与归因(PLAN-COLDSTART-CAPACITY.md)。
 - [ ] 高时延上传 / 极端乱序吞吐复测(5760 B 发送缓冲代价核对)。
+- [ ] 12:02:23 板子自重启一次(Edge 退出后,COM6 消失/uptime 归零/power_on=false):过滤后的串口捕获止于复位行之前,panic/watchdog/brownout 不可辨;4 次 Edge 重复 310/310 online、无再重启(PR#9 数字表见 PLAN-RESIDUAL-RETEST.md)。
 
 ## 来源
 ProxyHive《System proxy vs TUN mode vs per-app rules》;Clash Verge 指南《System Proxy vs TUN Mode》;clashpark《Clash 的 TUN 模式》(协议栈 system/gvisor/mixed/mips、auto-route/strict-route);metacubex wiki TUN 页(per-platform 实现与权限表);sing-box internals《Outbound Groups: Selector and URLTest》《TUN listener L3》;Clash 组语义文章群(url-test/fallback/load-balance、halving MA、tolerance、no-failback)。
