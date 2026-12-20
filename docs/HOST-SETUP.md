@@ -189,4 +189,4 @@ novpn
 - 入口:`/tmp/wsh.exp "<cmd>"`(ssh Administrator@10.0.0.141);复杂 PS = `/tmp/probeN.ps1` → `iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'` → `powershell -NoProfile -EncodedCommand $B64`;传文件 = `/tmp/wscp.exp <local> C:/Temp/<name>`。
 - 串口分工:**COM6 = board console 日志**(115200,兼 1200 触发下载模式);**COM3 = esptool 烧录口**;GetPortNames 可能只列 COM1/COM6(COM3 在烧录态出现)——drain 日志用 COM6,别再摸 COM3。
 - 输出纪律:每条结论一行 `LEG=<name> rc=… raw=…`;单次 probe 输出 <2 KB 防 ssh Cut;`ConvertFrom-Json` 后取字段用 `IndexOf`+`Substring`+`[Math]::Min` 守卫;`curl -w`/`-o` 与 `--data-binary=@FILE` 必须数组 splat(`@W`、`'--data-binary' '@C:\Temp\f.bin'`)。
-- 烧录:COM6@1200 触发 → `esptool --chip esp32s3 -p COM3 write_flash 0x20000 C:\Temp\<bin>`;app-only 即可,storage 仅 geoip 变更时。
+- 烧录:COM6@1200 触发 → `esptool --chip esp32s3 -p COM3 write_flash 0x20000 C:\Temp\<bin>`;app-only 即可;storage(www 资产 + geoip)变更时烧 `0xC20000 C:\Temp\<storage>.bin`——www 在 littlefs image 里,只烧 0x20000 不生效。

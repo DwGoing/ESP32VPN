@@ -22,6 +22,9 @@
 - opportunistic:Edge 退出非预期重启的 reset reason(backlog 唯一未勾行)。
 - 装饰:portal 断词换行、LVGL 打磨、ACCEPTANCE closure checklist。
 
+## 封板后增量
+- **V1.1** `www/index.html` 节点页排序 select 默认值 = `fast`(延迟↑升序,未测速节点垫底);www 走 `storage` 分区 littlefs image(`littlefs_create_partition_image(storage www …)`),**改 www 须烧 0xC20000**,只烧 0x20000 不生效——本次踩坑记录。storage 重烧后 geoip `recovery=backup` 自愈正常。
+
 ## 清理记录(2026-12-20 执行完毕)
 - worker dispatch 全 release(cover 两条:ctx_52e3e3f4741e + follow-up ctx_bb55d62d280a stop+release)。
 - `git worktree remove` cover worktree;已合分支删 7 条(baidu-proxy-hang-lan / coldstart-residual-retest / cover / dual-path-rtt-switch / flounder / geoip-overlay-restore / proxy-port-local-portal),仓库只剩 main。
