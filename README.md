@@ -91,7 +91,10 @@ for recovery rules and the live `/api/status` fields.
 Windows can keep `ProxyOverride=<local>`. The board serves its HTTP portal
 on the proxy port and sends IPv4 literals on the USB or connected STA subnet
 directly over that interface, even in global PROXY mode. See the
-[Windows tests and connection limits](docs/PLAN-BAIDU-DIRECT-FIX.md).
+[Windows routing tests](docs/PLAN-BAIDU-DIRECT-FIX.md) and
+[Edge cold-start measurements](docs/PLAN-COLDSTART-CAPACITY.md).
+Idle relays close after 15 s. With clients queued, a relay can give up its
+worker after 3 s of inactivity if the last data came from upstream.
 
 ## Web console
 
@@ -121,7 +124,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 155 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 156 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

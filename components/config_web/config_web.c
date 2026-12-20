@@ -1036,6 +1036,8 @@ static esp_err_t build_status_resp(const char *uri, const char *status_text, loc
     proxy_rates_t rates = proxy_rates();
     cJSON_AddNumberToObject(obj, "up_mbps", proxy_rate_round2(rates.up_mbps));
     cJSON_AddNumberToObject(obj, "down_mbps", proxy_rate_round2(rates.down_mbps));
+    cJSON_AddNumberToObject(obj, "heap_min_free", heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+    cJSON_AddNumberToObject(obj, "internal_min_free", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     cJSON_AddNumberToObject(obj, "uptime_s", esp_timer_get_time()/1000000);
     cJSON_AddBoolToObject(obj, "power_on", esp_reset_reason() == ESP_RST_POWERON);
     bool geoip_blob_ok = filter.audit && geoip_blob_valid_path(GEOIP_BLOB_PATH);
