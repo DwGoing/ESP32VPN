@@ -49,3 +49,11 @@ B2 Wi-Fi:S3 = 2.4 GHz 1x1 802.11n(PHY 72.2-150 Mbps 档、实跑 20-40 Mbps 档)
 
 ### 排序与不修什么
 先 A(便宜、切份额)→ C(独立弱项)→ B2 遥测顺手做;B1 = 文档级接受。**三案都抬不过 USB 12 Mbps 硅帽**;节点延迟与 worker 数已排除在帽外。
+
+## 隔离腿补测结果(方案 A,2026-12-20)
+
+probe61:Windows `http.server:8010` serve 16 MiB,`curl -x socks5://192.168.88.1:1080` 三轮 **337197 / 341086 / 338857 B/s,全 200、16777216 B 完整** → 中位 **2.71 Mbps**;同服务器 HTTP 代理形态复现 404(335 B 快败)→ **absolute-form 请求行伪影归因成立**(proxy_srv 原样中继,S`impleHTTPRequestHandler` 不认绝对 URI;SOCKS5 上行 origin-form 故 200),固件零改成立。
+
+**判读(修订帽归属)**:lx 腿数据走 USB **两跳**(Win→板 16 MiB + 板→Win 16 MiB)= 每载荷字节 2× USB;2.71 Mbps × 2 = **5.42 Mbps 链路有效吞吐**。对照 vx 单路 4.9 Mbps ≈ 链路有效的 90%,par 聚合 5.9 Mbps ≈ 链路顶 → **USB NCM 链路(12 Mbps 标称 FS、有效 ~5-6 Mbps)是绑定帽**;relay/lwIP 开销已含在链路预算内,Wi-Fi 与节点份额不绑定(vx 已近链路顶)。hx 17.3 Mbps = 有线绕开 USB 的对照,与判读自洽。上传弱项(C 案)同在此链路内 + snd buf 5760,待 C 案样本复核。
+
+**结论**:方案 A 关案——帽 = USB 链路;抬速度需动链路本身(NCM 聚合/USB 拓扑/或接受),relay 与 Wi-Fi/节点非主帽。B2 遥测与 C 上传复评仍开放。
