@@ -101,3 +101,7 @@ Windows PowerShell IWR 使用 `-UseBasicParsing -TimeoutSec 20`，不传 -Proxy�
 | http://10.0.0.2/ | 200 | 1280 | 40 |
 
 curl.exe 通过 HTTP 代理先后请求 gstatic HTTPS 和 HTTP 的 /generate_204，再请求 http://example.com/，最后通过 SOCKS5h 请求 gstatic HTTPS /generate_204。四次 rc=0，依次 204 / 204 / 200 / 204，用时 0.441 / 0.246 / 0.446 / 0.429 s。门户串口 LOCAL_PORTAL，路由器 DIRECT WIFI_STA。终态 USB 与 STA 在线，egress 和 egress_active 均为 wifi，EspNat 数量 0，ProxyEnable=1，ProxyOverride 仅 `<local>`。
+
+## 协调者复验(2026-12-20,main = c5a47fe)
+
+删 sdkconfig 重新 reconfigure 后构建(1,693,584 B),esptool 烧板 Hash verified。COM6 串口监听下八向并发 IWR(google/baidu/chatgpt 各两路 + gstatic 204 + 门户):`client queue full` **0 行**;三站整页 200(baidu 桌面 UA 整页 / 默认 UA 仍为 227 B 的 https→http JS 跳板,浏览器执行即落整页);`egress=wifi`、`egress_active=wifi`。主人体感确认:**冷启动问题已解决**。残留缺口(浏览器退出后 proxy 偶短时 failed、高时延上传/极端乱序吞吐)保持上表记录,另列 backlog。
