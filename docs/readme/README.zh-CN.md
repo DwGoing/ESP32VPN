@@ -72,6 +72,8 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 
 板子已配置可用节点且能连上保存的 2.4 GHz Wi-Fi 时，换电脑只需设置代理。每次上电经 USB 执行无 DNS 字面 IP 探测（`223.5.5.5:53` / `1.1.1.1:53`，限时 3 s，失败 30 s 后重试一次）并写入 NVS `host` 或 `wifi`，探测期间照走运行时 `host→STA` 快速兜底与恢复探针。网页手动 `wifi→host` 会弹确认框（实时探测 + 失败时显示可复制的 Windows NAT 配方），`host→wifi` 立即生效；已建立连接保持原路径。
 
+Windows 保留 `ProxyOverride=<local>` 即可。板子在代理端口直接提供 HTTP 门户。USB 或已连接 STA 子网的 IPv4 字面地址经对应网卡直连，全局 PROXY 开启时也生效。详见[台架实测与并发限制](../PLAN-BAIDU-DIRECT-FIX.md)。
+
 ## 网页控制台
 
 <p align="center">
@@ -100,7 +102,7 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,153 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,155 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 

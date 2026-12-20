@@ -35,6 +35,20 @@ static inline bool proxy_direct_via_wifi(bool wifi_egress, const char *host)
     return wifi_egress && host && !proxy_usb_local(host);
 }
 
+typedef enum { PROXY_LAN_NONE, PROXY_LAN_USB, PROXY_LAN_STA } proxy_lan_t;
+
+// IPv4 literals only. Both interface fields are in network byte order.
+static inline proxy_lan_t proxy_lan_path(const char *host, uint32_t sta, uint32_t mask)
+{
+    if (proxy_usb_local(host)) return PROXY_LAN_USB;
+    geoip_ip_t ip;
+    if (!sta || !mask || !dns_parse_literal_ip(host, &ip) || ip.len != 4)
+        return PROXY_LAN_NONE;
+    uint32_t dst;
+    memcpy(&dst, ip.bytes, sizeof dst);
+    return (dst & mask) == (sta & mask) ? PROXY_LAN_STA : PROXY_LAN_NONE;
+}
+
 typedef enum {
     PROXY_LOCAL_NONE = 0,
     PROXY_LOCAL_PORTAL,

@@ -21,9 +21,10 @@
 #include <sys/select.h>
 #include <unistd.h>
 
-enum { WORKERS = 4, BUFFER = 16384 };
+enum { WORKERS = 8, QUEUE_DEPTH = 4, BUFFER = 16384 };
 static proxy_cfg_t config;
 static QueueHandle_t clients;
+static _Thread_local int next_client = -1;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static proxy_state_t last_result;
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -99,16 +100,31 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
     int nfds = (client > upstream ? client : upstream) + 1;
     bool input = true;
     size_t down = 0;
+    bool answered = false;
+    int64_t last_io = esp_timer_get_time();
     while (via_wifi || usb_gadget_link()) {
         fd_set readable;
         FD_ZERO(&readable);
         if (input) FD_SET(client, &readable);
         FD_SET(upstream, &readable);
         bool pending = s && tunnel_pending(s);
-        struct timeval tv = {.tv_sec = pending ? 0 : 60};
+        struct timeval tv = {.tv_sec = pending ? 0 : 1};
         int n = select(nfds, &readable, NULL, NULL, &tv);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 || (n == 0 && !pending)) return;
+        if (n < 0) return;
+        if (n == 0 && !pending) {
+            int64_t idle = esp_timer_get_time() - last_io;
+            if (idle >= 60000000) return;
+            // Claim one waiting client before releasing this relay. Never
+            // evict all idle relays for a single queued request.
+            if (proxy_relay_can_yield(idle, answered) &&
+                xQueueReceive(clients, &next_client, 0) == pdTRUE) {
+                ESP_LOGI("proxy", "idle relay yielded to queued client");
+                return;
+            }
+            continue;
+        }
+        last_io = esp_timer_get_time();
         if (input && FD_ISSET(client, &readable)) {
             ssize_t k = recv(client, buf, BUFFER, 0);
             if (k < 0) return;
@@ -117,6 +133,7 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
                 shutdown(upstream, SHUT_WR);
             } else {
                 if (s ? tunnel_write(s, buf, k) != k : proxy_send(upstream, buf, k)) return;
+                answered = false;
                 if (s) record_bytes((size_t)k, 0);
             }
         }
@@ -133,6 +150,7 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
                 return;
             }
             down += k;
+            answered = true;
             if (s) record_bytes(0, (size_t)k);
         }
     }
@@ -188,6 +206,13 @@ static const char *proto_label(const proxy_target_t *t)
 
 static void serve(int fd, uint8_t *buf)
 {
+    // Speculative browser connections should not consume the full handshake
+    // timeout while other clients are waiting.
+    struct timeval first = {.tv_sec = 2};
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(fd, &readable);
+    if (select(fd + 1, &readable, NULL, NULL, &first) <= 0) return;
     struct timeval timeout = {.tv_sec = 10};
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -217,10 +242,18 @@ static void serve(int fd, uint8_t *buf)
         proxy_reply(fd, target.socks, false);
         return;
     }
+    esp_netif_ip_info_t lan = {0};
+    if (target.address[0] == 1) {
+        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (sta && esp_netif_is_netif_up(sta)) esp_netif_get_ip_info(sta, &lan);
+    }
+    proxy_lan_t local = proxy_lan_path(target.host, lan.ip.addr, lan.netmask.addr);
     bool need_geoip = false;
     routing_action_t action = ROUTE_DIRECT;
     if (config.rules_lock) xSemaphoreTake(config.rules_lock, portMAX_DELAY);
-    if (config.gproxy && *config.gproxy) {
+    if (local != PROXY_LAN_NONE) {
+        action = ROUTE_DIRECT;
+    } else if (config.gproxy && *config.gproxy) {
         action = ROUTE_PROXY;
     } else if (!routing_has_geoip(config.rules)) {
         action = routing_eval(config.rules, target.host, target.port, NULL, NULL);
@@ -247,10 +280,12 @@ static void serve(int fd, uint8_t *buf)
         node_t unused;
         bool wifi_egress = false;
         config.current_node(&unused, &wifi_egress);
-        stream_relay_begin(wifi_egress, proxy_usb_local(target.host));
+        stream_relay_begin(wifi_egress || local == PROXY_LAN_STA, local == PROXY_LAN_USB);
         int upstream = stream_dial(target.host, target.port);
         bool direct_wifi = stream_relay_end();
         if (upstream < 0) {
+            ESP_LOGW("proxy", "%s DIRECT dial failed port=%u via=%s", proto_label(&target),
+                     target.port, direct_wifi ? "WIFI_STA" : "USB_NCM");
             proxy_reply(fd, target.socks, false);
             return;
         }
@@ -310,10 +345,12 @@ static void worker(void *arg)
 {
     int fd;
     for (;;) {
-        if (xQueueReceive(clients, &fd, portMAX_DELAY) == pdTRUE) {
-            serve(fd, arg);
-            close(fd);
-        }
+        if (next_client >= 0) {
+            fd = next_client;
+            next_client = -1;
+        } else if (xQueueReceive(clients, &fd, portMAX_DELAY) != pdTRUE) continue;
+        serve(fd, arg);
+        close(fd);
     }
 }
 
@@ -339,7 +376,11 @@ static void listener(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        if (!config.accept_client(fd) || xQueueSend(clients, &fd, 0) != pdTRUE) close(fd);
+        if (!config.accept_client(fd)) close(fd);
+        else if (xQueueSend(clients, &fd, 0) != pdTRUE) {
+            ESP_LOGW("proxy", "client queue full");
+            close(fd);
+        }
     }
 }
 
@@ -364,7 +405,7 @@ esp_err_t proxy_srv_start(const proxy_cfg_t *cfg)
     if (!dns_lock || !dns_cache) goto fail;
     dns_cache_init(&dns_cache[0]);
     dns_cache_init(&dns_cache[1]);
-    clients = xQueueCreate(WORKERS, sizeof(int));
+    clients = xQueueCreate(QUEUE_DEPTH, sizeof(int));
     if (!clients) goto fail;
     int count = 0;
     for (; count < WORKERS; count++) {

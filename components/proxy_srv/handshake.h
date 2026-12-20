@@ -5,6 +5,12 @@
 
 enum { PROXY_REPLAY_MAX = 2048 };
 
+// Only yield an idle worker to a queued client after a response.
+static inline bool proxy_relay_can_yield(int64_t idle_us, bool answered)
+{
+    return answered && idle_us >= 8000000;
+}
+
 typedef struct {
     bool socks;
     bool http_plain;

@@ -521,6 +521,26 @@ static void local_portal_action_ports_and_self_ip(void)
     TEST_ASSERT_EQUAL(PROXY_LOCAL_NONE, proxy_local_portal_action("2001:db8::1", 80, "192.168.88.1"));
 }
 
+static void lan_direct_uses_connected_interface_only(void)
+{
+    uint32_t sta = inet_addr("10.0.0.167"), mask = inet_addr("255.255.255.0");
+    TEST_ASSERT_EQUAL(PROXY_LAN_STA, proxy_lan_path("10.0.0.2", sta, mask));
+    TEST_ASSERT_EQUAL(PROXY_LAN_USB, proxy_lan_path("192.168.88.2", sta, mask));
+    TEST_ASSERT_EQUAL(PROXY_LAN_USB, proxy_lan_path("192.168.88.2", 0, 0));
+    TEST_ASSERT_EQUAL(PROXY_LAN_NONE, proxy_lan_path("10.0.1.2", sta, mask));
+    TEST_ASSERT_EQUAL(PROXY_LAN_STA, proxy_lan_path("10.0.1.2", sta, inet_addr("255.255.254.0")));
+    TEST_ASSERT_EQUAL(PROXY_LAN_NONE, proxy_lan_path("10.0.0.2", sta, 0));
+    TEST_ASSERT_EQUAL(PROXY_LAN_NONE, proxy_lan_path("www.baidu.com", sta, mask));
+    TEST_ASSERT_EQUAL(PROXY_LAN_NONE, proxy_lan_path("2001:db8::1", sta, mask));
+}
+
+static void relay_pressure_spares_active_and_pending_responses(void)
+{
+    TEST_ASSERT_FALSE(proxy_relay_can_yield(7999999, true));
+    TEST_ASSERT_TRUE(proxy_relay_can_yield(8000000, true));
+    TEST_ASSERT_FALSE(proxy_relay_can_yield(10000000, false));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -549,5 +569,7 @@ int main(void)
     RUN_TEST(direct_via_wifi_keeps_usb_subnet_local);
     RUN_TEST(usb_self_matches_board_ip_only);
     RUN_TEST(local_portal_action_ports_and_self_ip);
+    RUN_TEST(lan_direct_uses_connected_interface_only);
+    RUN_TEST(relay_pressure_spares_active_and_pending_responses);
     return UNITY_END();
 }

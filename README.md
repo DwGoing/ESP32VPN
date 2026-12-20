@@ -88,6 +88,11 @@ relays (except USB-local DIRECT). Clients can reconnect on the new route.
 See [dual-path selection and bench results](docs/PLAN-DUALPATH-RTT-INTERRUPT.md)
 for recovery rules and the live `/api/status` fields.
 
+Windows can keep `ProxyOverride=<local>`. The board serves its HTTP portal
+on the proxy port and sends IPv4 literals on the USB or connected STA subnet
+directly over that interface, even in global PROXY mode. See the
+[Windows tests and connection limits](docs/PLAN-BAIDU-DIRECT-FIX.md).
+
 ## Web console
 
 <p align="center">
@@ -116,7 +121,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 153 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 155 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
