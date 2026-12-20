@@ -45,6 +45,7 @@
 - [x] [高时延上传与乱序注入复测](PLAN-RESIDUAL-RETEST.md)已对照 65536 B 与 5760 B，并保留全局 5760 B。未复现公网 95% 长缺口。
 - [ ] [Edge 退出后的一次非预期重启](PLAN-RESIDUAL-RETEST.md)未取得 reset reason（过滤后的串口捕获止于复位行之前，panic/watchdog/brownout 不可辨）；4 次 Edge 重复 310/310 online、无再重启。
 - [x] USB 链路帽(12 Mbps 标称 FS、有效 ~5-6 Mbps)→ **测量关案**(2026-12-20 item 124 三腿互证:lx 两跳算术 2.71×2=5.42、vx 4.9≈90%、par 5.9 顶墙;relay/Wi-Fi/节点非绑定;hx 17.3 = 有线绕开 USB 对照)
+- [ ] socks5 字面量路径 google/chatgpt TLS 经节点 D07(rtts 345ms)挂死 rc97 = 节点质量项;换节点(`/api/select`)复测或接受 → 见 ACCEPTANCE-WINDOWS-COVERAGE.md
 - [ ] 上传方向恒速 ~0.8 Mbps+尾败:tick 日志定位 = 上游 ACK 时钟节流(在途 ~20 KB/RTT;桥/.client 窗/信用/隧道均排除);修复候选 LWIP_TCP_WND/MSS clamp 或接受为产品帽 → 见 SPEED-ITEM-124.md
 
 ## 来源
