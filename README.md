@@ -130,7 +130,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 159 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 165 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

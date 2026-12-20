@@ -106,7 +106,7 @@ CONNECT 或 SOCKS 空预连接关闭时，代理状态保持不变。Wi-Fi 中�
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,159 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,165 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 
