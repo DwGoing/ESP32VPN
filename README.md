@@ -97,6 +97,10 @@ directly over that interface, even in global PROXY mode. See the
 [Edge cold-start measurements](docs/PLAN-COLDSTART-CAPACITY.md).
 Idle relays close after 15 s. With clients queued, a relay can give up its
 worker after 3 s of inactivity if the last data came from upstream.
+An unused CONNECT or SOCKS tunnel closing without application data leaves
+the proxy indicator unchanged. After 32 KiB of upload, a Wi-Fi relay can
+increase its upstream TCP send buffer to 12 MSS. See the
+[status and throughput retest](docs/PLAN-RESIDUAL-RETEST.md).
 
 ## Web console
 
@@ -126,7 +130,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 162 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 159 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 

@@ -548,6 +548,38 @@ static void relay_idle_timeout_boundary(void)
     TEST_ASSERT_TRUE(proxy_relay_expired(15000000));
 }
 
+static void upload_credit_only_once_on_sta(void)
+{
+    size_t sent = 0;
+    TEST_ASSERT_FALSE(proxy_upload_crossed(&sent, 16384, true));
+    TEST_ASSERT_FALSE(proxy_upload_crossed(&sent, 16383, true));
+    TEST_ASSERT_TRUE(proxy_upload_crossed(&sent, 1, true));
+    TEST_ASSERT_FALSE(proxy_upload_crossed(&sent, 16384, true));
+    TEST_ASSERT_EQUAL(32768, sent);
+    sent = 0;
+    TEST_ASSERT_FALSE(proxy_upload_crossed(&sent, 16384, false));
+    TEST_ASSERT_EQUAL(16384, sent);
+    TEST_ASSERT_FALSE(proxy_upload_crossed(&sent, 16384, false));
+}
+
+static void empty_preconnect_is_inconclusive(void)
+{
+    TEST_ASSERT_FALSE(proxy_result_known(0, -1));
+    TEST_ASSERT_FALSE(proxy_result_known(0, 0));
+    TEST_ASSERT_TRUE(proxy_result_known(0, 1));  // server speaks first
+    TEST_ASSERT_TRUE(proxy_result_known(1, -1));
+    TEST_ASSERT_TRUE(proxy_result_known(512, 0)); // replayed HTTP request
+}
+
+static void upload_credit_preserves_outstanding_bytes(void)
+{
+    TEST_ASSERT_EQUAL(17280, proxy_upload_credit(5760, 5760, 1440));
+    TEST_ASSERT_EQUAL(12960, proxy_upload_credit(1440, 5760, 1440));
+    TEST_ASSERT_EQUAL(11520, proxy_upload_credit(0, 5760, 1440));
+    TEST_ASSERT_EQUAL(65536, proxy_upload_credit(65536, 65536, 1440));
+    TEST_ASSERT_EQUAL(12960, proxy_upload_credit(12960, 5760, 1440));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -579,5 +611,8 @@ int main(void)
     RUN_TEST(lan_direct_uses_connected_interface_only);
     RUN_TEST(relay_pressure_spares_active_and_pending_responses);
     RUN_TEST(relay_idle_timeout_boundary);
+    RUN_TEST(upload_credit_only_once_on_sta);
+    RUN_TEST(upload_credit_preserves_outstanding_bytes);
+    RUN_TEST(empty_preconnect_is_inconclusive);
     return UNITY_END();
 }

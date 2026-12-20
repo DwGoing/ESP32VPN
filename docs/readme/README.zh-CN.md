@@ -76,6 +76,8 @@ export all_proxy=socks5h://192.168.88.1:1080  # SOCKS5
 
 Windows 保留 `ProxyOverride=<local>` 即可。板子在代理端口直接提供 HTTP 门户。USB 或已连接 STA 子网的 IPv4 字面地址经对应网卡直连，全局 PROXY 开启时也生效。详见[台架实测与并发限制](../PLAN-BAIDU-DIRECT-FIX.md)。
 
+CONNECT 或 SOCKS 空预连接关闭时，代理状态保持不变。Wi-Fi 中继累计上传达到 32 KiB 后，可将该上游连接的 TCP 发送缓冲增至 12 MSS。详见[状态与吞吐复测](../PLAN-RESIDUAL-RETEST.md)。
+
 ## 网页控制台
 
 <p align="center">
@@ -104,7 +106,7 @@ Windows 保留 `ProxyOverride=<local>` 即可。板子在代理端口直接提�
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,162 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,159 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 
