@@ -890,7 +890,7 @@ function filteredNodes() {
     .filter((r) => (!typeFilter || typeFilter === r.type) && r.name.toLowerCase().includes(q));
   if (sort === 'name') {
     rows.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true }));
-  } else if (sort !== 'source') {
+  } else {
     const rank = (ms) => (ms > 0 ? (sort === 'fast' ? ms : -ms) : 10000);
     rows.sort((a, b) => rank(a.ms) - rank(b.ms));
   }
