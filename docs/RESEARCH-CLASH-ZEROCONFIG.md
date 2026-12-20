@@ -40,7 +40,7 @@
 - [x] 换路时打断存量连接(interrupt_exist_connections 语义)→ PR #6 `7afe720`(双端 shutdown + `relay close on switch` 日志);
 - [x] 代理口服务自家门户 → PR #7 `96af7f7`(`local_portal.c` 经 httpd_queue_work 直服;浏览器 bypass 仍可留作 LAN 加速);
 - [x] macOS / Linux 硬件格复跑 → **主人自测**(mac 预期:boot 字面 IP 探测败于 mac 默认不转发 → 判 wifi,记录实际行为即可,不算回归);
-- [ ] 路由器静态路由变体的实测(需路由器管理员权限)。
+- [x] 路由器静态路由变体 → **不计入必要测试**(2026-12-20 主人:路由器不可控、无管理员入口;拓扑②挂起,三拓扑对照表与代价记账仍在上方,日后拿到路由器权限再补实测)。
 - [x] 浏览器退出后 proxy 短时 failed 已复现，见[空预连接收尾归因](PLAN-RESIDUAL-RETEST.md)。
 - [x] [高时延上传与乱序注入复测](PLAN-RESIDUAL-RETEST.md)已对照 65536 B 与 5760 B，并保留全局 5760 B。未复现公网 95% 长缺口。
 - [ ] [Edge 退出后的一次非预期重启](PLAN-RESIDUAL-RETEST.md)未取得 reset reason（过滤后的串口捕获止于复位行之前，panic/watchdog/brownout 不可辨）；4 次 Edge 重复 310/310 online、无再重启。
