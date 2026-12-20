@@ -536,9 +536,16 @@ static void lan_direct_uses_connected_interface_only(void)
 
 static void relay_pressure_spares_active_and_pending_responses(void)
 {
-    TEST_ASSERT_FALSE(proxy_relay_can_yield(7999999, true));
-    TEST_ASSERT_TRUE(proxy_relay_can_yield(8000000, true));
+    TEST_ASSERT_FALSE(proxy_relay_can_yield(2999999, true));
+    TEST_ASSERT_TRUE(proxy_relay_can_yield(3000000, true));
+    TEST_ASSERT_FALSE(proxy_relay_can_yield(3000000, false));
     TEST_ASSERT_FALSE(proxy_relay_can_yield(10000000, false));
+}
+
+static void relay_idle_timeout_boundary(void)
+{
+    TEST_ASSERT_FALSE(proxy_relay_expired(14999999));
+    TEST_ASSERT_TRUE(proxy_relay_expired(15000000));
 }
 
 int main(void)
@@ -571,5 +578,6 @@ int main(void)
     RUN_TEST(local_portal_action_ports_and_self_ip);
     RUN_TEST(lan_direct_uses_connected_interface_only);
     RUN_TEST(relay_pressure_spares_active_and_pending_responses);
+    RUN_TEST(relay_idle_timeout_boundary);
     return UNITY_END();
 }

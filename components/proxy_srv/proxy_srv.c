@@ -21,7 +21,7 @@
 #include <sys/select.h>
 #include <unistd.h>
 
-enum { WORKERS = 8, QUEUE_DEPTH = 4, BUFFER = 16384 };
+enum { WORKERS = 12, QUEUE_DEPTH = 16, BUFFER = 16384 };
 static proxy_cfg_t config;
 static QueueHandle_t clients;
 static _Thread_local int next_client = -1;
@@ -114,7 +114,7 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
         if (n < 0) return;
         if (n == 0 && !pending) {
             int64_t idle = esp_timer_get_time() - last_io;
-            if (idle >= 60000000) return;
+            if (proxy_relay_expired(idle)) return;
             // Claim one waiting client before releasing this relay. Never
             // evict all idle relays for a single queued request.
             if (proxy_relay_can_yield(idle, answered) &&
@@ -376,8 +376,13 @@ static void listener(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        if (!config.accept_client(fd)) close(fd);
-        else if (xQueueSend(clients, &fd, 0) != pdTRUE) {
+        if (!config.accept_client(fd)) {
+            close(fd);
+            continue;
+        }
+        // Give a saturated pool one yield interval before dropping the client.
+        // The listen backlog absorbs new arrivals while this task waits.
+        if (xQueueSend(clients, &fd, pdMS_TO_TICKS(PROXY_RELAY_YIELD_MS)) != pdTRUE) {
             ESP_LOGW("proxy", "client queue full");
             close(fd);
         }

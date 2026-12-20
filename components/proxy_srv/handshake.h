@@ -3,12 +3,17 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { PROXY_REPLAY_MAX = 2048 };
+enum { PROXY_REPLAY_MAX = 2048, PROXY_RELAY_YIELD_MS = 3000 };
 
 // Only yield an idle worker to a queued client after a response.
 static inline bool proxy_relay_can_yield(int64_t idle_us, bool answered)
 {
-    return answered && idle_us >= 8000000;
+    return answered && idle_us >= PROXY_RELAY_YIELD_MS * 1000;
+}
+
+static inline bool proxy_relay_expired(int64_t idle_us)
+{
+    return idle_us >= 15000000;
 }
 
 typedef struct {

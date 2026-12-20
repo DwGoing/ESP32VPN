@@ -66,7 +66,14 @@ bool usb_gadget_uplink(struct ifreq *iface)
 
 static esp_err_t transmit(void *ctx, void *buffer, size_t len)
 {
-    return tinyusb_net_send_sync(buffer, len, NULL, pdMS_TO_TICKS(100));
+    esp_err_t err = tinyusb_net_send_sync(buffer, len, NULL, pdMS_TO_TICKS(100));
+    // esp_tinyusb returns ESP_FAIL before accepting a frame when all NCM
+    // buffers are busy. Give USB one tick to drain. Never replay a timeout.
+    if (err == ESP_FAIL) {
+        vTaskDelay(1);
+        err = tinyusb_net_send_sync(buffer, len, NULL, pdMS_TO_TICKS(100));
+    }
+    return err;
 }
 
 static void release_rx(void *ctx, void *buffer)
