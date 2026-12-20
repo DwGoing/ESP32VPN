@@ -2,7 +2,7 @@
 
 基线 `main @ f790b05`，分支 `fix/geoip-overlay`。配套设计见 [DESIGN-GEOIP-CN](DESIGN-GEOIP-CN.md) 与 [PLAN-GEOIP-CN](PLAN-GEOIP-CN.md)。
 
-> **状态**：代码、主机单测（13 套件 / 162 项）与 ESP32-S3 固件构建已通过；**台架复验待执行（Pending）**（等待 `residual-retest` 释放 Windows 台架与单板后补测并回填实测记录）。
+> **状态**：代码、主机单测（13 套件 / 162 项）、ESP32-S3 固件构建与 Windows 台架实板复验（T1–T6）**全部通过**；终态 `egress=wifi`、`egress_active=wifi`、`proxy=online`、`EspNat=0`、`ProxyOverride=<local>`、`geoip.source=littlefs`（4134/1293），13 项 `nvs.*` 审计键全 `true`。
 
 ## 背景与根因
 
@@ -70,7 +70,7 @@
 | 资源 | 预算 / 容量 | 当前占用 / 峰值估算 | 余量 |
 | --- | --- | --- | --- |
 | `app_fat` 分区 | `0xB00000`（`11,534,336 B`） | `esp32_vpn.bin` `1,695,936 B`（`0x19e0c0`） | `9,838,400 B`（`0x961f40`，**85%**） |
-| `storage`（LittleFS `/www`） | `0x3E0000`（`4,063,232 B` / `3,968 KiB`） | `index.html` `61,810 B` + `app.js` `58,323 B` + `geoip.blob` `64,116 B` = `184,249 B`；原子写 `.tmp` 峰值 `248,365 B`（`~242.5 KiB`，**6.1%**） | `>3.6 MiB`（**>93%**；实板 `esp_littlefs_info` 精确读数待台架补填） |
+| `storage`（LittleFS `/www`） | `0x3E0000`（`4,063,232 B` / `3,968 KiB`） | `index.html` `61,810 B` + `app.js` `58,323 B` + `geoip.blob` `64,116 B` = `184,249 B`；原子写 `.tmp` 峰值 `248,365 B`（`~242.5 KiB`，**6.1%**）；**实板 `esp_littlefs_info` 实测 `200,704 B`（`196 KiB`，4.94%）** | 实板余 `3,862,528 B`（`3,772 KiB`，**95.06%**） |
 | `nodecache`（NVS） | `0x100000`（`1,048,576 B` / `1 MiB`） | 仅手动更新时镜像 `geoip_blob_v1`，上限 `256 KiB`（典型 64,116 B 占 **6.1%**）；含既有 `nodes_v2`/`latency_v1`（161 节点）合计估算 `~115 KiB`（~11%） | `~900 KiB` |
 | PSRAM（8 MiB） | `8,388,608 B` | `geoip_db` 活跃拷贝 `64,116 B`（Tier 1–3；Tier 4 `embedded_fallback` 直接指 rodata 为 0 B） | 相比既有占用仅 `~0.8%` |
 | 内部 RAM | — | 启动期 `geoip-init` 临时栈 `8,192 B`（完成即释放）；常驻仅 `geoip_recovery` 指针（4 B） | 零常驻增长 |
@@ -102,13 +102,46 @@ SHA256 storage.bin                   2f46aa2f2bda5f569d5948164ce817c1d26472c986d
   - `geoip_overlay_fallback_when_littlefs_unwritable`（不可写路径→无备份 `embedded_fallback` / 有备份 `backup_mem`，均返回 `ESP_OK`）
   - `geoip_backup_persist_cap_and_failure_clears_stale`（上限边界与保存失败清理旧键、`async_ops_start_geoip_ex(..., keep_url=true)` 透传验证）
 
-## 台架复验（Pending）
+## 台架复验（2026-12-20，Windows 台架 `10.0.0.141`）
 
-> 当前 Windows 台架（`10.0.0.141`，单板 `COM6`/`COM3`）由 `residual-retest` worker 占用进行自重启复测；待协调者通知释放后按以下矩阵执行并回填实测输出：
+环境：`DESKTOP-F6HSJS9`（`10.0.0.141`），`COM6@1200` → `COM3`，`esptool` 刷写 `esp32_vpn.bin`（`1,695,936 B`）与 `storage.bin`（`4,063,232 B`），保留 `nvs`（`0x9000`）与 `nodecache`（`0xB20000`）。无 `EspNat`，`ProxyEnable=1`，`ProxyOverride=<local>`。
 
-- **T1（Tier 3 `storage` 重置自愈）**：`COM6@1200` → `COM3` 烧录 `0x20000`（`esp32_vpn.bin`）与 `0xC20000`（`storage.bin`），保留 `nvs`/`nodecache`；核对串口 `geoip loaded source=littlefs recovery=embedded v4=4134 v6=1293 storage=<used>/<total>` 与 `/api/status?audit=1` 13 项 `nvs.*` 全 `true`。
-- **T2（Tier 1 正常重启零写盘）**：不刷 `storage.bin`，经 `esptool read_mac --after hard_reset` 复位；核对 `recovery=existing`、`source=littlefs`、`4134/1293`。
-- **T3（门户展示）**：访问 `http://192.168.88.1/` 与 `/app.js` 核对显示 `GEOIP littlefs` 与 `littlefs 覆盖：4134 IPv4 + 1293 IPv6（共 5427）`。
-- **T4（CN/非 CN 规则路由不回归）**：既有规则下百度 `DIRECT`、gstatic `PROXY`；临时写入 `GEOIP,CN,DIRECT\nMATCH,PROXY` 验证 CN 直连 / 非 CN 走代理，随后立即还原原规则并核对 `nvs.rules=true`。
-- **T5（手动 `POST /api/geoip` 与 Tier 2 备份存活）**：`ftp://` 拒绝 422；本地 HTTP 服务 `192.168.88.2:18090` 推送 3-CIDR 测试文件（`keep_url: true`）→ `manual` / `2+1` / `backup=1`；仅重刷 `0xC20000`（`storage.bin`）重启 → `recovery=backup` / `2+1`；再以 `keep_url: true` 推送 `tools/geoip-cn.txt` 恢复 `4134/1293` 且 `geoip.url` 保持默认 URL。
-- **T6（终态核对）**：`egress=wifi`、`egress_active=wifi`、`EspNat=0`、`ProxyOverride=<local>`、`proxy=online`、`geoip.source=littlefs`（`4134/1293`）、全部 13 项 `nvs.*` 为 `true`。
+基线快照（`12:00:48`）：`geoip={"v4": 4134, "v6": 1293, "total": 5427, "source": "embedded", "error": ""}`，`nvs.geoip_blob=false`，既有规则 `201` 条（`6,746` 字符）。
+
+| 用例 | 操作与检查 | 实测结果 |
+| --- | --- | --- |
+| **T1（Tier 3 `storage` 重置自愈）** | 刷 `0x20000` + `0xC20000`（双 hash verified） | `COM6` 捕获 `I (1804) config: geoip loaded source=littlefs recovery=embedded v4=4134 v6=1293 storage=200704/4063232`；`/api/status?audit=1` 返回 `source="littlefs"`、`recovery="embedded"`、`4134/1293/5427`、`error=""`、13 项 `nvs.*` 全 `true`；`heap_min_free=7,227,748`、`internal_min_free=39,828` |
+| **T2（Tier 1 正常重启）** | 仅重刷 `0x20000`（保留 T1 已物化的 `storage`） | `/api/status?audit=1` 返回 `source="littlefs"`、`recovery="existing"`、`4134/1293/5427`、13 项 `nvs.*` 全 `true`；`heap_min_free=7,225,580`、`internal_min_free=40,588` |
+| **T3（门户展示 / 无头 Edge）** | `GET /` 与 `/app.js` + 无头 Edge CDP | `/` `200`（`61,810 B`）、`/app.js` `200`（`58,323 B`，含 `GEOIP littlefs` / `littlefs 覆盖` / `已从内置库自动恢复`）；总览 `#kpiNvs` 显示 `GEOIP littlefs`（+`订阅已存`），分流页 `#geoipState` 显示 `littlefs 覆盖：4134 IPv4 + 1293 IPv6（共 5427）`，`#geoipDesc` 显示 `CN 网段命中后直连，降低延迟。` |
+| **T4（CN / 非 CN 规则路由）** | 既有规则与临时 `GEOIP,CN,DIRECT\nMATCH,PROXY`（无 `EspNat`） | 既有规则：百度 HTTPS `200`（`1.091s`，`CONNECT DIRECT via=WIFI_STA`）、gstatic `204`（`0.435s`，`CONNECT PROXY via=WIFI_STA src=10.0.0.167`）。临时规则：百度 HTTP `200`（`0.065s`，`HTTP DIRECT via=WIFI_STA`）、百度 HTTPS `200`（`1.365s`，`CONNECT DIRECT via=WIFI_STA`）、gstatic `204`（`0.294s`，`CONNECT PROXY via=WIFI_STA`）、`example.com` HTTP `200`（`0.287s`，`HTTP PROXY via=WIFI_STA src=10.0.0.167`）。随后原样还原 `201` 条规则：`len=6746`、`exact_match=True`、`nvs.rules=true` |
+| **T5a（非法 URL 校验）** | `POST /api/geoip {"geoip_url":"ftp://invalid/cn.txt"}` | HTTP `422`，保留 `4134/1293`、`littlefs`/`existing` 与默认 URL |
+| **T5b（手动更新 + 镜像）** | 本地 `http://192.168.88.2:18090/test.txt`（3 条 CIDR），`keep_url: true` | HTTP `202` → `dl.state="idle"`、`source="littlefs"`、`recovery="manual"`、`v4=2`、`v6=1`、`total=3`、默认 URL 保留、`nvs.geoip_url=true`、`nvs.geoip_blob=true`；串口 `geoip updated source=littlefs v4=2 v6=1 backup=1` |
+| **T5c（Tier 2 跨 `storage` 重置恢复）** | 仅重刷 `0xC20000`（`storage.bin`，hash verified），保留 `nodecache` | 启动 12 s 查询 `/api/status?audit=1`：`source="littlefs"`、`recovery="backup"`、`v4=2`、`v6=1`、`total=3`、13 项 `nvs.*` 全 `true`（证明 `nodecache/vpn/geoip_blob_v1` 跨 `storage` 重置存活） |
+| **T5d（恢复 canonical 库）** | 本地 `http://192.168.88.2:18090/geoip-cn.txt`（`87,367 B`），`keep_url: true` | HTTP `202` → `source="littlefs"`、`recovery="manual"`、`4134/1293/5427`、默认 URL 保留、`nvs.geoip_url=true`、`nvs.geoip_blob=true`；串口 `geoip updated source=littlefs v4=4134 v6=1293 backup=1` |
+| **T6（终态核对）** | `gstatic 204` + `/api/status?audit=1` + 宿主清理 | `gstatic` `204`（`0.362s`）；`egress=wifi`、`egress_active=wifi`、`sta=true`、`usb=true`、`gproxy=false`、`proxy=online`、`error=""`、`rules_len=6746`（`rules_exact=True`）、`geoip.source=littlefs`（`4134/1293`）、13 项 `nvs.*` 全 `true`、`heap_min_free=6,682,788`、`internal_min_free=23,008`；宿主 `nat_count=0`、`ProxyEnable=1`、`ProxyOverride=<local>`、临时防火墙规则与服务已清理 |
+
+### 台架并行插曲记录
+
+`12:12:15` T1 完成并落盘 `geoip_t1_status.json` 后 1 秒（`12:12:16`），协调者执行 PR #10（`7dcb258`）合并后复验将 `C:\Temp\vpn.bin`（`1,693,920 B`）刷回 `0x20000`，导致首次 T2 触发前 `COM6` 断开且 `/api/status` 中 `geoip.recovery` 暂时消失（`/www/geoip.blob` 未被清空，`source="littlefs"` 与 `nvs.geoip_blob=true` 保持不变）。经协调者确认释放台架后重刷 `0x20000`（`geoip_vpn.bin` `1,695,936 B`）完成上述 T2–T6。
+
+### 串口摘录
+
+```text
+I (1224) config: NVS nodes=161 selected=138 gproxy=0 ap_manual=1(1)
+I (1394) usbncm: dhcp lease 192.168.88.2 -> ba:1f:3f:d0:9c:fe
+I (1804) config: geoip loaded source=littlefs recovery=embedded v4=4134 v6=1293 storage=200704/4063232
+I (51234) proxy: CONNECT DIRECT port=443 via=WIFI_STA
+I (52524) proxy: CONNECT PROXY port=443 via=WIFI_STA src=10.0.0.167
+I (53264) config: rules saved count=1
+I (53444) proxy: HTTP DIRECT port=80 via=WIFI_STA
+I (53524) proxy: CONNECT DIRECT port=443 via=WIFI_STA
+I (54914) proxy: CONNECT PROXY port=443 via=WIFI_STA
+I (55384) proxy: HTTP PROXY port=80 via=WIFI_STA src=10.0.0.167
+I (55714) config: rules saved count=201
+I (86594) post: /api/geoip len=69 raw='{"geoip_url": "http://192.168.88.2:18090/test.txt", "keep_url": true}'
+I (90854) config: geoip HTTP 200 length=62
+I (90874) config: geoip updated source=littlefs v4=2 v6=1 backup=1
+I (14344) post: /api/geoip len=73 raw='{"geoip_url": "http://192.168.88.2:18090/geoip-cn.txt", "keep_url": true}'
+I (14354) config: geoip HTTP 200 length=87367
+I (16314) config: geoip updated source=littlefs v4=4134 v6=1293 backup=1
+```
