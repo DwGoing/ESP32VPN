@@ -16,6 +16,31 @@ static inline bool proxy_relay_expired(int64_t idle_us)
     return idle_us >= 15000000;
 }
 
+// Saturate so even multi-GiB transfers cross the threshold only once.
+static inline bool proxy_upload_crossed(size_t *sent, size_t chunk, bool via_wifi)
+{
+    const size_t threshold = 32 * 1024;
+    if (*sent >= threshold) return false;
+    if (chunk < threshold - *sent) {
+        *sent += chunk;
+        return false;
+    }
+    *sent = threshold;
+    return via_wifi;
+}
+
+// A preconnect can close from either end without exchanging application data.
+static inline bool proxy_result_known(size_t uploaded, int first_read)
+{
+    return uploaded != 0 || first_read > 0;
+}
+
+static inline size_t proxy_upload_credit(size_t available, size_t initial, size_t mss)
+{
+    size_t target = 12 * mss;
+    return initial < target && available <= initial ? available + (target - initial) : available;
+}
+
 typedef struct {
     bool socks;
     bool http_plain;

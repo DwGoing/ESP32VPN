@@ -12,6 +12,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/idf_additions.h"
+#include "lwip/api.h"
+#include "lwip/priv/sockets_priv.h"
+#include "lwip/tcp.h"
+#include "lwip/tcpip.h"
 #include <errno.h>
 #include <arpa/inet.h>
 #include <string.h>
@@ -95,7 +99,20 @@ proxy_state_t proxy_state(void)
     return result;
 }
 
-static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
+// IDF 5.5.6 has no SO_SNDBUF. Only touch the owned upstream on the TCP/IP
+// thread. The worker waits for this callback before it can close/reuse the fd.
+static void expand_upload(void *arg)
+{
+    struct lwip_sock *sock = lwip_socket_dbg_get_socket(*(int *)arg);
+    if (!sock || !sock->conn || NETCONNTYPE_GROUP(sock->conn->type) != NETCONN_TCP) return;
+    struct tcp_pcb *pcb = sock->conn->pcb.tcp;
+    if (!pcb || pcb->state != ESTABLISHED || TCP_SND_QUEUELEN < 16) return;
+    // snd_buf is remaining credit. ACKs will return bytes already in flight.
+    pcb->snd_buf = proxy_upload_credit(pcb->snd_buf, TCP_SND_BUF, pcb->mss);
+}
+
+static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node,
+                        bool via_wifi, size_t uploaded)
 {
     int nfds = (client > upstream ? client : upstream) + 1;
     bool input = true;
@@ -132,6 +149,8 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
                 input = false;
                 shutdown(upstream, SHUT_WR);
             } else {
+                if (proxy_upload_crossed(&uploaded, (size_t)k, via_wifi))
+                    (void)tcpip_callback_wait(expand_upload, &upstream);
                 if (s ? tunnel_write(s, buf, k) != k : proxy_send(upstream, buf, k)) return;
                 answered = false;
                 if (s) record_bytes((size_t)k, 0);
@@ -140,7 +159,7 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
         if (pending || FD_ISSET(upstream, &readable)) {
             ssize_t k = s ? tunnel_read(s, buf, BUFFER) : recv(upstream, buf, BUFFER, 0);
             if (s && k == TUNNEL_CONTROL) continue;
-            if (node) {
+            if (node && proxy_result_known(uploaded, (int)k)) {
                 record_result(node, via_wifi, k > 0 ? PROXY_OK : PROXY_FAILED);
                 node = NULL;
             }
@@ -156,10 +175,11 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
     }
 }
 
-static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node, bool via_wifi)
+static void bridge(int client, int upstream, tunnel_t *s, uint8_t *buf, const node_t *node,
+                   bool via_wifi, size_t replayed)
 {
     stream_relay_attach(client, upstream, via_wifi);
-    bridge_loop(client, upstream, s, buf, node, via_wifi);
+    bridge_loop(client, upstream, s, buf, node, via_wifi, replayed);
     stream_relay_detach();
 }
 
@@ -297,7 +317,7 @@ static void serve(int fd, uint8_t *buf)
         if (ready) {
             ESP_LOGI("proxy", "%s DIRECT port=%u via=%s", proto_label(&target), target.port,
                      direct_wifi ? "WIFI_STA" : "USB_NCM");
-            bridge(fd, upstream, NULL, buf, NULL, direct_wifi);
+            bridge(fd, upstream, NULL, buf, NULL, direct_wifi, target.http_plain ? target.replay_len : 0);
         }
         close(upstream);
         return;
@@ -336,7 +356,7 @@ static void serve(int fd, uint8_t *buf)
             inet_ntop(AF_INET, &src.sin_addr, ip, sizeof ip);
         ESP_LOGI("proxy", "%s PROXY port=%u via=%s src=%s", proto_label(&target),
                  target.port, via_wifi ? "WIFI_STA" : "USB_NCM", ip);
-        bridge(fd, tunnel_fd(s), s, buf, &node, via_wifi);
+        bridge(fd, tunnel_fd(s), s, buf, &node, via_wifi, target.http_plain ? target.replay_len : 0);
     }
     tunnel_close(s);
 }
