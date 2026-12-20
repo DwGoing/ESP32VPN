@@ -69,3 +69,7 @@ probe61:Windows `http.server:8010` serve 16 MiB,`curl -x socks5://192.168.88.1:1
 B2 遥测顺手落地:`status.wifi` 增 `rssi/channel/phy_11n`,`state/ssid` 改真值(STA_UP→"up"+ap_info.ssid),tests 165/0、bin 1,696,992、烧板。实测 **rssi=-57 dBm / ch1 / phy_11n=true** → 信号不弱,Wi-Fi 信号帽排除。
 
 egress 对照(host vs wifi,socks5 上传四档):hup 262144=rc55@5.6s、1048576=rc55@17.3s、5242880=rc28@60s;wup 3.8/6.3/16.2/60s 同形态 → **与 egress 无关**(host 档经 `proxy_upload_crossed` 返回 false 不扩容,wifi 档扩容亦无抬升,与 48 mss 负效互证)。爬速恒 ~0.35-0.8 Mbps 且随尺寸线性、尾端 rc55/rc28 → 板内上传路径恒速限制,非 Wi-Fi、非节点、非信用帽。剩余嫌疑:client pcb 接收窗/邮箱(PR#9 RECVMBOX 128)或 `proxy_send` 写序;instrumented build(桥内 2 s 周期计数日志)为下一步候选,本轮不开。
+
+## instrumented build 定位结果(2026-12-20,proxy_up tick 日志)
+
+bridge_loop 加 2 s 周期 tick(up/rd/wr/sel + client rcv_wnd `cw` + upstream snd_buf `us` + snd_queuelen `sq`)。1 MiB 上传样本(rc55 @14.6 s)六 tick:rd==wr 恒等(桥不吞字节)、cw=251-346 KB(client 窗充裕)、us=416-1248(偶 9232)、sq=5-15 pbuf(≈8-21 KB 在途未 ACK)→ **上行被上游 ACK 时钟节流**:在途 ~20 KB / RTT ≈ 0.8 Mbps,与四档尺寸爬速吻合;host/wifi 两 egress 同形态 → 非隧道、非 Wi-Fi 信号、非信用帽、非桥写序。剩余嫌疑:board↔node TCP 的 window-scale/延迟 ACK 交互(lwIP 默认 vs Windows 直传协商差异)。修复候选(下一轮):LWIP_TCP_WND/MSS clamp、或上行独立窗口旋钮;或接受 0.8 Mbps 为产品帽(与下载 4.9 Mbps 不对称记录在案)。tick 日志留 INFO(仅上传 relay 期间出日志)。

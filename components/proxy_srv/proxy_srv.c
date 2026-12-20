@@ -118,7 +118,11 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
     bool input = true;
     size_t down = 0;
     bool answered = false;
+    size_t client_rd = 0;
+    size_t up_wr = 0;
+    uint32_t sel_n = 0;
     int64_t last_io = esp_timer_get_time();
+    int64_t last_up_log = last_io;
     while (via_wifi || usb_gadget_link()) {
         fd_set readable;
         FD_ZERO(&readable);
@@ -127,6 +131,7 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
         bool pending = s && tunnel_pending(s);
         struct timeval tv = {.tv_sec = pending ? 0 : 1};
         int n = select(nfds, &readable, NULL, NULL, &tv);
+        sel_n++;
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return;
         if (n == 0 && !pending) {
@@ -149,9 +154,11 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
                 input = false;
                 shutdown(upstream, SHUT_WR);
             } else {
+                client_rd += (size_t)k;
                 if (proxy_upload_crossed(&uploaded, (size_t)k, via_wifi))
                     (void)tcpip_callback_wait(expand_upload, &upstream);
                 if (s ? tunnel_write(s, buf, k) != k : proxy_send(upstream, buf, k)) return;
+                up_wr += (size_t)k;
                 answered = false;
                 if (s) record_bytes((size_t)k, 0);
             }
@@ -171,6 +178,24 @@ static void bridge_loop(int client, int upstream, tunnel_t *s, uint8_t *buf, con
             down += k;
             answered = true;
             if (s) record_bytes(0, (size_t)k);
+        }
+        if (client_rd > 0 && esp_timer_get_time() - last_up_log >= 2000000) {
+            last_up_log = esp_timer_get_time();
+            size_t cw = 0, usb_snd = 0;
+            uint16_t sq = 0;
+            struct lwip_sock *csock = lwip_socket_dbg_get_socket(client);
+            if (csock && csock->conn) {
+                struct tcp_pcb *cp = csock->conn->pcb.tcp;
+                if (cp) cw = cp->rcv_wnd;
+            }
+            struct lwip_sock *usock = lwip_socket_dbg_get_socket(upstream);
+            if (usock && usock->conn) {
+                struct tcp_pcb *up = usock->conn->pcb.tcp;
+                if (up) { usb_snd = up->snd_buf; sq = up->snd_queuelen; }
+            }
+            ESP_LOGI("proxy_up", "tick up=%u rd=%u wr=%u sel=%u cw=%u us=%u sq=%u err=%d",
+                     (unsigned)uploaded, (unsigned)client_rd, (unsigned)up_wr, sel_n,
+                     (unsigned)cw, (unsigned)usb_snd, sq, errno);
         }
     }
 }
