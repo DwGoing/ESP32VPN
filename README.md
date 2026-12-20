@@ -130,7 +130,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 165 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 166 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
@@ -142,7 +142,9 @@ override); VLESS / REALITY host tests additionally need libsodium.
 Design and plan documents are Chinese-first: [AP switch](docs/DESIGN-AP-SWITCH.md) ·
 [CN GEOIP](docs/DESIGN-GEOIP-CN.md) · [GEOIP overlay recovery](docs/PLAN-GEOIP-OVERLAY.md) · [subscriptions & rules](docs/DESIGN-SUB-RULES.md) ·
 [host setup](docs/HOST-SETUP.md) · [LCD page](docs/LCD-ITEM-126.md) ·
-[persistence audit](docs/PERSIST-AUDIT.md) · [V1 baseline](docs/DESIGN-USB-GATEWAY-V1.md).
+[persistence audit](docs/PERSIST-AUDIT.md) · [V1 baseline](docs/DESIGN-USB-GATEWAY-V1.md) ·
+[seal record](docs/SEAL-V1.md) · [Windows full coverage](docs/ACCEPTANCE-WINDOWS-COVERAGE.md) ·
+[node TLS & upload analysis](docs/ANALYSIS-NODE-TLS-UPLOAD.md).
 
 ## License
 
