@@ -35,3 +35,17 @@
 ## 结论
 
 当前基线的真实速度帽 = **板侧共享路径(~5-6 Mbps 单/聚合)与上传方向(<1 Mbps)**,瓶颈在 USB NCM 链路 + lwIP relay + 板 STA Wi-Fi 的串联共享段与发送缓冲,不在单连接窗口、worker 数、节点延迟或 WAN。要抬速度:隔离 lx 腿定 USB/relay 份额 → 板 STA 天线/信道或 5G 频段候选 → 上传方向 snd buf 按连接扩容复评(PR#10 已做一半)。
+## 候选方案详述(2026-12-20 追加)
+
+### 方案 A · 隔离腿 lx 补测(切分 USB/relay 份额)
+机制:Windows `python -m http.server 8010` serve 16 MiB,`curl -x 192.168.88.1:1080 http://192.168.88.2:8010/big16.bin` → 数据走 Windows 磁盘→USB→板 lwIP→USB→curl,两跳 USB + relay memcpy,**零 Wi-Fi、零节点、零 WAN**。测得 `A = relay+USB 份额帽`。先修 404 谜:同服务器 `127.0.0.1:8010/big16.bin`=200 而代理目标 404 快败 → 用目录列表 `http://192.168.88.2:8010/` 与 COM6 日志 dial 行(`port=8010 via=?`)归因(代理 LAN 路径改写或服务器绑定)。判定带:A≈8-10 Mbps → relay+USB 近帽、Wi-Fi/节点份额小;A≈5-6 → 与 vx 同帽、relay/USB 即主帽;A≈12 → USB 硅帽精确、relay 可忽略。成本:一条探针+日志;风险:无;工时:小。
+
+### 方案 B · 板侧链路层(USB 硅帽 + Wi-Fi 可见性/天线/信道)
+B1 USB:ESP32-S3 USB OTG 为 full-speed 硅(12 Mbps),Windows 报 `UsbNcm Host Device rx/tx=12000000` 与硅帽一致 → 换 hub 不抬帽;mac 格复核(若 dock 报 480 再议)→ 否则 **记录为硬帽**,board 路径 ≤~10 Mbps 有效。
+B2 Wi-Fi:S3 = 2.4 GHz 1x1 802.11n(PHY 72.2-150 Mbps 档、实跑 20-40 Mbps 档)→ 5 Mbps 观测低于 Wi-Fi 实跑档 → Wi-Fi 非独帽,但**无 RSSI/信道/phy 速率暴露**无法诊断。固件小加:`status.wifi`/`sta` 补 rssi、channel、phy_rate 字段(或 LVGL 遥测行);bench 读值。判定:RSSI<-70 dBm → 天线/摆位候选;否则 Wi-Fi 份额小、回到 A 的切分。路由器不可控 → 信道只能记录不能选。成本:固件小改+台架;工时:小-中。
+
+### 方案 C · 上传方向复评(按连接 snd buf 扩容)
+机制:上传 = curl→USB→lwIP(snd buf 默认 5760,PR#10 已按连接扩容)→Wi-Fi→节点;本台架上传腿坏(10 MB 90 s 未传完、5 MB 2 s rc56)。步骤:5 样本(bytes=5-10 MB)记 rc 与中位;对照 PR#10 扩容量 knob(handshake.h/proxy_srv.c 按连接路径)调一档复测;可选 SOCKS5 vs CONNECT 上传对照。判定:中位 ≥1 Mbps 且 rc0 ≥4/5 → 关;否则扩按连接上限或加 MSS clamp 候选。预期:上传 <1 → 2-4 Mbps。成本:knob 实验+台架;工时:中。
+
+### 排序与不修什么
+先 A(便宜、切份额)→ C(独立弱项)→ B2 遥测顺手做;B1 = 文档级接受。**三案都抬不过 USB 12 Mbps 硅帽**;节点延迟与 worker 数已排除在帽外。
