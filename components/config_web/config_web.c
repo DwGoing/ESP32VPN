@@ -1144,9 +1144,17 @@ static esp_err_t build_status_resp(const char *uri, const char *status_text, loc
         cJSON_AddItemToArray(saved, cJSON_CreateString(networks.saved[i].ssid));
     if (networks.count) cJSON_AddNumberToObject(obj, "active_wifi", networks.active);
     cJSON *wifi = cJSON_AddObjectToObject(obj, "wifi");
-    cJSON_AddStringToObject(wifi, "state", async_wifi_state_str(async_ops.wifi.state));
-    cJSON_AddStringToObject(wifi, "ssid", async_ops.wifi.ssid);
+    const bool sta_up = (xEventGroupGetBits(wifi_bits) & STA_UP) != 0;
+    wifi_ap_record_t ap_info;
+    const bool ap_ok = sta_up && esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK;
+    cJSON_AddStringToObject(wifi, "state", sta_up ? "up" : async_wifi_state_str(async_ops.wifi.state));
+    cJSON_AddStringToObject(wifi, "ssid", ap_ok ? (const char *)ap_info.ssid : async_ops.wifi.ssid);
     cJSON_AddStringToObject(wifi, "error", async_ops.wifi.error);
+    if (ap_ok) {
+        cJSON_AddNumberToObject(wifi, "rssi", ap_info.rssi);
+        cJSON_AddNumberToObject(wifi, "channel", ap_info.primary);
+        cJSON_AddBoolToObject(wifi, "phy_11n", ap_info.phy_11n != 0);
+    }
     cJSON *dl = cJSON_AddObjectToObject(obj, "dl");
     const char *dl_kind = async_dl_kind_str(async_ops.dl.kind);
     if (dl_kind) cJSON_AddStringToObject(dl, "kind", dl_kind);

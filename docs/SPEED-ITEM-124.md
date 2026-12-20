@@ -63,3 +63,9 @@ probe61:Windows `http.server:8010` serve 16 MiB,`curl -x socks5://192.168.88.1:1
 样本 socks5 代理 5 MiB POST ×5:up1-3 rc28 60 s 零进度、up4-5 rc55 ~50 s 败;http 代理形态同病(ux1 90 s 未传完、aux1 2 s rc56)→ 与协议无关。**knob A/B**:PR#10 按连接扩容 `proxy_upload_credit` 目标 12→48 mss(handshake.h),build rc0、烧板、6 样本全 stall → **上游信用 knob 负效,回退 12 mss**(tests 165/0、bin 1,696,272、复烧 main)。对照:主机有线直传同节点同端点 5 MiB = 4.9-8.7 s(≈5-9 Mbps)、256 KiB = 5.3 s rc0 → 节点上行与 WAN 不弱;256 KiB 经板 rc55 @5.9 s → 板侧发送路径独立弱项坐实。串口 drain 无 upload/relay/credit 日志行 → 卡顿点不在日志可见处。
 
 **结论**:上传弱项 = 板侧 client→upstream 写路径(隧道上行 framing / client pcb 接收邮箱 / bridge_loop 写序候选),非上游信用、非节点、非 WAN;根因未定位,留 backlog 一行。下载 4.9 Mbps 已近 USB 链路顶,与上传不对称 → 不对称点在板内写序而非链路。
+
+## 上传写路径追因加录(2026-12-20,遥测落地后)
+
+B2 遥测顺手落地:`status.wifi` 增 `rssi/channel/phy_11n`,`state/ssid` 改真值(STA_UP→"up"+ap_info.ssid),tests 165/0、bin 1,696,992、烧板。实测 **rssi=-57 dBm / ch1 / phy_11n=true** → 信号不弱,Wi-Fi 信号帽排除。
+
+egress 对照(host vs wifi,socks5 上传四档):hup 262144=rc55@5.6s、1048576=rc55@17.3s、5242880=rc28@60s;wup 3.8/6.3/16.2/60s 同形态 → **与 egress 无关**(host 档经 `proxy_upload_crossed` 返回 false 不扩容,wifi 档扩容亦无抬升,与 48 mss 负效互证)。爬速恒 ~0.35-0.8 Mbps 且随尺寸线性、尾端 rc55/rc28 → 板内上传路径恒速限制,非 Wi-Fi、非节点、非信用帽。剩余嫌疑:client pcb 接收窗/邮箱(PR#9 RECVMBOX 128)或 `proxy_send` 写序;instrumented build(桥内 2 s 周期计数日志)为下一步候选,本轮不开。
