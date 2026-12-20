@@ -33,7 +33,9 @@
   pinned to core 1; UI task on core 0 with PSRAM relay stacks.
 - **Rule routing** — Clash-subset rules (`DOMAIN*`, `IP-CIDR*`, `DST-PORT`, `GEOIP`,
   `MATCH`, 256 in NVS), a global PROXY switch that bypasses them, and a CN-only
-  embedded GEOIP blob with lazy DNS + LRU cache.
+  embedded GEOIP blob with lazy DNS + LRU cache. The LittleFS overlay self-heals on
+  boot (restoring a manual update mirrored in `nodecache` `geoip_blob_v1`, or
+  materializing the embedded blob) so `storage` resets stay on `littlefs`.
 - **Subscriptions and probing** — Clash YAML (SS / VLESS / AnyTLS) and Base64 SS,
   proxies-only parsing, PSRAM node table cached in NVS across upgrades; per-node and
   batch latency probes with cached results.
@@ -124,7 +126,7 @@ hotspot SSID and rotating key, last error. See [docs/LCD-ITEM-126.md](docs/LCD-I
 ## Development
 
 ```sh
-test/run.sh          # 13 host suites, 156 tests (fixture-dependent ones skip gracefully)
+test/run.sh          # 13 host suites, 162 tests (fixture-dependent ones skip gracefully)
 test/run.sh board    # host-side board tests
 ```
 
@@ -134,7 +136,7 @@ override); VLESS / REALITY host tests additionally need libsodium.
 ## Documentation
 
 Design and plan documents are Chinese-first: [AP switch](docs/DESIGN-AP-SWITCH.md) ·
-[CN GEOIP](docs/DESIGN-GEOIP-CN.md) · [subscriptions & rules](docs/DESIGN-SUB-RULES.md) ·
+[CN GEOIP](docs/DESIGN-GEOIP-CN.md) · [GEOIP overlay recovery](docs/PLAN-GEOIP-OVERLAY.md) · [subscriptions & rules](docs/DESIGN-SUB-RULES.md) ·
 [host setup](docs/HOST-SETUP.md) · [LCD page](docs/LCD-ITEM-126.md) ·
 [persistence audit](docs/PERSIST-AUDIT.md) · [V1 baseline](docs/DESIGN-USB-GATEWAY-V1.md).
 

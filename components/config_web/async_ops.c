@@ -155,8 +155,11 @@ static void dl_worker(void *arg)
     const char *err = NULL;
     if (job->kind == ASYNC_DL_SUB && ops->hooks.run_sub) {
         err = ops->hooks.run_sub(job->url, job->keep_url, ops->hooks.ctx);
-    } else if (job->kind == ASYNC_DL_GEOIP && ops->hooks.run_geoip) {
-        err = ops->hooks.run_geoip(job->url, ops->hooks.ctx);
+    } else if (job->kind == ASYNC_DL_GEOIP) {
+        if (ops->hooks.run_geoip_ex)
+            err = ops->hooks.run_geoip_ex(job->url, job->keep_url, ops->hooks.ctx);
+        else if (ops->hooks.run_geoip)
+            err = ops->hooks.run_geoip(job->url, ops->hooks.ctx);
     }
     if (ops->hooks.on_dl_done) {
         ops->hooks.on_dl_done(job->kind, err, ops->hooks.ctx);
@@ -265,8 +268,8 @@ async_start_result_t async_ops_start_sub(async_ops_t *ops, const char *req_url,
     return start_dl(ops, ASYNC_DL_SUB, chosen, keep_url, "请等待测试结束再保存配置");
 }
 
-async_start_result_t async_ops_start_geoip(async_ops_t *ops, const char *req_url,
-                                           const char *current_url)
+async_start_result_t async_ops_start_geoip_ex(async_ops_t *ops, const char *req_url,
+                                              const char *current_url, bool keep_url)
 {
     char url[1025];
     const char *chosen = (req_url && *req_url) ? req_url : current_url;
@@ -277,5 +280,11 @@ async_start_result_t async_ops_start_geoip(async_ops_t *ops, const char *req_url
     if (!geoip_url_valid(url)) {
         return (async_start_result_t){422, "请输入 HTTP 或 HTTPS GEOIP 链接"};
     }
-    return start_dl(ops, ASYNC_DL_GEOIP, url, false, "请等待测试结束再保存 GEOIP");
+    return start_dl(ops, ASYNC_DL_GEOIP, url, keep_url, "请等待测试结束再保存 GEOIP");
+}
+
+async_start_result_t async_ops_start_geoip(async_ops_t *ops, const char *req_url,
+                                           const char *current_url)
+{
+    return async_ops_start_geoip_ex(ops, req_url, current_url, false);
 }

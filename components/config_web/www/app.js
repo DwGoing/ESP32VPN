@@ -854,7 +854,7 @@ function renderOverview() {
   /* KPI 4 —— 系统健康 */
   $('kpiUptime').textContent = fmtUptime(d.uptime_s);
   $('kpiRules').textContent = countRules(d.rules) + '/256';
-  const geoSrc = d.geoip && d.geoip.source === 'littlefs' ? 'GEOIP 已下载' : 'GEOIP 内置';
+  const geoSrc = d.geoip && d.geoip.source === 'littlefs' ? 'GEOIP littlefs' : 'GEOIP embedded';
   fill($('kpiNvs'),
     el('span', geoSrc, 'badge ' + (d.geoip && d.geoip.source === 'littlefs' ? 'success' : 'muted')),
     el('span', d.has_url ? '订阅已存' : '订阅未导入', 'badge ' + (d.has_url ? 'info' : 'muted')));
@@ -1106,7 +1106,7 @@ function renderRouting() {
   const anyDl = dlBusy(d);
   const testRun = !!(d.test && d.test.running);
   if (g) {
-    const src = g.source === 'littlefs' ? '已下载覆盖' : '内置兜底';
+    const src = g.source === 'littlefs' ? 'littlefs 覆盖' : 'embedded 兜底';
     const badge = $('geoipState');
     const gErr = (dlState.kind === 'geoip' && dlState.state === 'failed' && dlState.error) || g.error;
     if (dlGeoip) {
@@ -1117,7 +1117,16 @@ function renderRouting() {
       badge.textContent = src + '：' + g.v4 + ' IPv4 + ' + g.v6 + ' IPv6（共 ' + g.total + '）';
       badge.className = 'badge ' + (gErr ? 'danger' : g.source === 'littlefs' ? 'success' : 'muted');
       let desc = 'CN 网段命中后直连，降低延迟。';
-      if (gErr) desc = '上次下载失败：' + gErr;
+      if (gErr) {
+        desc = '上次下载失败：' + gErr;
+      } else if (g.source === 'littlefs') {
+        const recMap = {
+          backup: '（已从缓存自动恢复）',
+          embedded: '（已从内置库自动恢复）',
+          manual: '（手动下载）',
+        };
+        if (recMap[g.recovery]) desc += recMap[g.recovery];
+      }
       $('geoipDesc').textContent = desc;
     }
     if (!geoipDirty) $('geoipUrl').value = g.url || '';

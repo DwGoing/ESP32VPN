@@ -159,9 +159,49 @@ static bool validate_blob(const uint8_t *buf, size_t len, uint32_t *v4_out, uint
         prev6_pfx = pfx;
     }
 
-    *v4_out = v4;
-    *v6_out = v6;
+    if (v4_out) *v4_out = v4;
+    if (v6_out) *v6_out = v6;
     return true;
+}
+
+bool geoip_blob_validate(const uint8_t *buf, size_t len, uint32_t *v4_out, uint32_t *v6_out)
+{
+    return validate_blob(buf, len, v4_out, v6_out);
+}
+
+size_t geoip_blob_size(const geoip_db_t *db)
+{
+    if (!db || (db->v4_count == 0 && db->v6_count == 0)) return 0;
+    if (db->v4_count && !db->v4) return 0;
+    if (db->v6_count && !db->v6) return 0;
+    if (db->v4_count > (GEOIP_MAX_BLOB_BYTES - GEOIP_HEADER_SIZE) / GEOIP_V4_ENTRY) return 0;
+    size_t v4_bytes = (size_t)db->v4_count * GEOIP_V4_ENTRY;
+    if (db->v6_count > (GEOIP_MAX_BLOB_BYTES - GEOIP_HEADER_SIZE - v4_bytes) / GEOIP_V6_ENTRY)
+        return 0;
+    return GEOIP_HEADER_SIZE + v4_bytes + (size_t)db->v6_count * GEOIP_V6_ENTRY;
+}
+
+esp_err_t geoip_blob_serialize(const geoip_db_t *db, uint8_t *out, size_t cap, size_t *len_out)
+{
+    size_t need = geoip_blob_size(db);
+    if (!need) return ESP_ERR_INVALID_ARG;
+    if (!out || cap < need) return ESP_ERR_INVALID_SIZE;
+    wr_le32(out, GEOIP_MAGIC);
+    wr_le32(out + 4, db->v4_count);
+    wr_le32(out + 8, db->v6_count);
+    size_t off = GEOIP_HEADER_SIZE;
+    if (db->v4_count) {
+        size_t bytes = (size_t)db->v4_count * GEOIP_V4_ENTRY;
+        memcpy(out + off, db->v4, bytes);
+        off += bytes;
+    }
+    if (db->v6_count) {
+        size_t bytes = (size_t)db->v6_count * GEOIP_V6_ENTRY;
+        memcpy(out + off, db->v6, bytes);
+        off += bytes;
+    }
+    if (len_out) *len_out = off;
+    return ESP_OK;
 }
 
 esp_err_t geoip_parse_text(const char *text, size_t len, geoip_db_t *out)
@@ -441,6 +481,47 @@ esp_err_t geoip_blob_write_path(const char *path, const geoip_db_t *db)
         remove(tmp);
         return ESP_FAIL;
     }
+    return ESP_OK;
+}
+
+esp_err_t geoip_blob_write_raw_path(const char *path, const uint8_t *buf, size_t len)
+{
+    if (!path || !*path || !geoip_blob_validate(buf, len, NULL, NULL))
+        return ESP_ERR_INVALID_ARG;
+
+    char tmp[256];
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return ESP_ERR_INVALID_ARG;
+
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return ESP_FAIL;
+
+    bool ok = fwrite(buf, 1, len, f) == len;
+    if (ok && fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        remove(tmp);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t geoip_load_from_blob(const uint8_t *buf, size_t len, bool from_file, geoip_db_t *out)
+{
+    if (!out) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof *out);
+    uint32_t v4 = 0, v6 = 0;
+    if (!geoip_blob_validate(buf, len, &v4, &v6)) return ESP_ERR_INVALID_ARG;
+
+    uint8_t *copy = geoip_realloc(NULL, len);
+    if (!copy) return ESP_ERR_NO_MEM;
+    memcpy(copy, buf, len);
+    out->v4_count = v4;
+    out->v6_count = v6;
+    out->v4 = v4 ? copy + GEOIP_HEADER_SIZE : NULL;
+    out->v6 = v6 ? copy + GEOIP_HEADER_SIZE + (size_t)v4 * GEOIP_V4_ENTRY : NULL;
+    out->owned = copy;
+    out->from_file = from_file;
     return ESP_OK;
 }
 

@@ -31,6 +31,8 @@
   固定核 1;UI 任务在核 0,中继栈落 PSRAM。
 - **规则分流** —— Clash 子集(`DOMAIN*`、`IP-CIDR*`、`DST-PORT`、`GEOIP`、`MATCH`,
   256 条存 NVS)、旁路规则的全局 PROXY 开关、CN-only 内置 GEOIP blob + 懒解析 LRU。
+  启动时自动自愈 littlefs overlay(优先从 `nodecache` `geoip_blob_v1` 恢复手动更新备份,
+  无备份则物化内置 blob),确保 `storage` 重置后仍留在 `littlefs`。
 - **订阅与测速** —— Clash YAML(SS / VLESS / AnyTLS)与 Base64 SS,只解析
   `proxies:`;节点表落 PSRAM 并 NVS 缓存跨升级存活;单节点与批量测速带缓存。
 - **零构建网页控制台** —— 两个文件烧进 littlefs:总览 / 节点 / 分流 / 网络与系统,
@@ -102,7 +104,7 @@ Windows 保留 `ProxyOverride=<local>` 即可。板子在代理端口直接提�
 ## 开发
 
 ```sh
-test/run.sh          # 13 个主机套件,155 测试(缺 fixture 的套件优雅跳过)
+test/run.sh          # 13 个主机套件,162 测试(缺 fixture 的套件优雅跳过)
 test/run.sh board    # 主机侧板端测试
 ```
 
@@ -113,7 +115,7 @@ SS 回环测试(需 `shadowsocks-libev` + mbedTLS 3)与 VLESS/REALITY 主机测�
 ## 文档索引
 
 设计与计划文档为中文优先:[AP 开关](../../docs/DESIGN-AP-SWITCH.md) ·
-[CN GEOIP](../../docs/DESIGN-GEOIP-CN.md) · [订阅与规则](../../docs/DESIGN-SUB-RULES.md) ·
+[CN GEOIP](../../docs/DESIGN-GEOIP-CN.md) · [GEOIP overlay 恢复](../../docs/PLAN-GEOIP-OVERLAY.md) · [订阅与规则](../../docs/DESIGN-SUB-RULES.md) ·
 [主机设置](../../docs/HOST-SETUP.md) · [LCD 状态页](../../docs/LCD-ITEM-126.md) ·
 [持久化审计](../../docs/PERSIST-AUDIT.md) · [V1 基线](../../docs/DESIGN-USB-GATEWAY-V1.md)。
 

@@ -276,6 +276,94 @@ static void load_overlay_priority_and_fallback(void)
     remove(tmpl);
 }
 
+static void blob_validate_serialize_and_load_from_blob(void)
+{
+    uint32_t v4 = 0, v6 = 0;
+    TEST_ASSERT_EQUAL_UINT(64116, geoip_embedded_blob_len);
+    TEST_ASSERT_TRUE(geoip_blob_validate(geoip_embedded_blob, geoip_embedded_blob_len, &v4, &v6));
+    TEST_ASSERT_EQUAL_UINT32(4134, v4);
+    TEST_ASSERT_EQUAL_UINT32(1293, v6);
+    TEST_ASSERT_TRUE(geoip_blob_validate(geoip_embedded_blob, geoip_embedded_blob_len, NULL, NULL));
+
+    uint8_t bad_magic[20] = {0xde, 0xad, 0xbe, 0xef, 1, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t empty_blob[12] = {0x31, 0x4f, 0x45, 0x47, 0, 0, 0, 0, 0, 0, 0, 0};
+    TEST_ASSERT_FALSE(geoip_blob_validate(NULL, 0, NULL, NULL));
+    TEST_ASSERT_FALSE(geoip_blob_validate(geoip_embedded_blob, 11, NULL, NULL));
+    TEST_ASSERT_FALSE(geoip_blob_validate(geoip_embedded_blob, geoip_embedded_blob_len - 1, NULL, NULL));
+    TEST_ASSERT_FALSE(geoip_blob_validate(bad_magic, sizeof bad_magic, NULL, NULL));
+    TEST_ASSERT_FALSE(geoip_blob_validate(empty_blob, sizeof empty_blob, NULL, NULL));
+
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      geoip_load_from_blob(bad_magic, sizeof bad_magic, true, &db));
+    TEST_ASSERT_EQUAL(ESP_OK,
+                      geoip_load_from_blob(geoip_embedded_blob, geoip_embedded_blob_len, false, &db));
+    TEST_ASSERT_FALSE(db.from_file);
+    TEST_ASSERT_NOT_NULL(db.owned);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+    TEST_ASSERT_EQUAL_UINT(64116, geoip_blob_size(&db));
+    TEST_ASSERT_EQUAL_UINT(0, geoip_blob_size(NULL));
+
+    uint8_t small[16] = {0};
+    size_t written = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, geoip_blob_serialize(&db, small, sizeof small, &written));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, geoip_blob_serialize(NULL, small, sizeof small, &written));
+
+    uint8_t *buf = malloc(geoip_embedded_blob_len);
+    TEST_ASSERT_NOT_NULL(buf);
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_blob_serialize(&db, buf, geoip_embedded_blob_len, &written));
+    TEST_ASSERT_EQUAL_UINT(geoip_embedded_blob_len, written);
+    TEST_ASSERT_EQUAL_MEMORY(geoip_embedded_blob, buf, geoip_embedded_blob_len);
+    geoip_free(&db);
+
+    geoip_db_t copy = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_load_from_blob(buf, written, true, &copy));
+    free(buf);
+    TEST_ASSERT_TRUE(copy.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, copy.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, copy.v6_count);
+
+    geoip_ip_t cn4 = make_v4("114.114.114.114");
+    geoip_ip_t cn6 = make_v6("2400:3200::1");
+    geoip_ip_t us4 = make_v4("8.8.8.8");
+    geoip_ip_t us6 = make_v6("2001:4860:4860::8888");
+    TEST_ASSERT_TRUE(geoip_lookup(&copy, &cn4));
+    TEST_ASSERT_TRUE(geoip_lookup(&copy, &cn6));
+    TEST_ASSERT_FALSE(geoip_lookup(&copy, &us4));
+    TEST_ASSERT_FALSE(geoip_lookup(&copy, &us6));
+    geoip_free(&copy);
+}
+
+static void blob_write_raw_path_validates_before_writing(void)
+{
+    char tmpl[] = "/tmp/geoip_raw_XXXXXX";
+    int fd = mkstemp(tmpl);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+    close(fd);
+    remove(tmpl);
+
+    uint8_t bad_magic[20] = {0xde, 0xad, 0xbe, 0xef, 1, 0, 0, 0, 0, 0, 0, 0};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      geoip_blob_write_raw_path(tmpl, bad_magic, sizeof bad_magic));
+    TEST_ASSERT_NULL(fopen(tmpl, "rb"));
+
+    TEST_ASSERT_EQUAL(ESP_OK,
+                      geoip_blob_write_raw_path(tmpl, geoip_embedded_blob, geoip_embedded_blob_len));
+    geoip_db_t db = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, geoip_load_path(tmpl, &db));
+    TEST_ASSERT_TRUE(db.from_file);
+    TEST_ASSERT_EQUAL_UINT32(4134, db.v4_count);
+    TEST_ASSERT_EQUAL_UINT32(1293, db.v6_count);
+
+    geoip_ip_t cn = make_v4("223.5.5.5");
+    geoip_ip_t us = make_v4("1.1.1.1");
+    TEST_ASSERT_TRUE(geoip_lookup(&db, &cn));
+    TEST_ASSERT_FALSE(geoip_lookup(&db, &us));
+    geoip_free(&db);
+    remove(tmpl);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -285,5 +373,7 @@ int main(void)
     RUN_TEST(dedup_sort_and_nested);
     RUN_TEST(embedded_blob_matches_text);
     RUN_TEST(load_overlay_priority_and_fallback);
+    RUN_TEST(blob_validate_serialize_and_load_from_blob);
+    RUN_TEST(blob_write_raw_path_validates_before_writing);
     return UNITY_END();
 }

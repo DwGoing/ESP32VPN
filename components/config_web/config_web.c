@@ -75,7 +75,9 @@ static char subscription[1025];
 enum { RULES_TEXT_CAP = 16385 };
 static char *rules_text;
 static rule_list_t *rules;
+enum { GEOIP_NVS_BACKUP_MAX = 256 * 1024 };
 static geoip_db_t geoip_db;
+static const char *geoip_recovery = "embedded";
 static char geoip_url[1025];
 static char geoip_error[96];
 
@@ -761,29 +763,73 @@ static bool geoip_save_url_cb(const char *url, void *ctx)
     return nvs_set_str(store, "geoip_url", url) == ESP_OK && nvs_commit(store) == ESP_OK;
 }
 
+static bool geoip_backup_load_cb(uint8_t **buf_out, size_t *len_out, void *ctx)
+{
+    (void)ctx;
+    *buf_out = NULL;
+    *len_out = 0;
+    size_t len = 0;
+    if (nvs_get_blob(cache, "geoip_blob_v1", NULL, &len) != ESP_OK ||
+        !len || len > GEOIP_NVS_BACKUP_MAX)
+        return false;
+    uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+    if (nvs_get_blob(cache, "geoip_blob_v1", buf, &len) != ESP_OK) {
+        free(buf);
+        return false;
+    }
+    *buf_out = buf;
+    *len_out = len;
+    return true;
+}
+
+static bool geoip_backup_save_cb(const uint8_t *buf, size_t len, void *ctx)
+{
+    (void)ctx;
+    esp_err_t rc = nvs_set_blob(cache, "geoip_blob_v1", buf, len);
+    if (rc == ESP_OK) rc = nvs_commit(cache);
+    if (rc != ESP_OK)
+        ESP_LOGW(TAG, "geoip backup save failed: %s", esp_err_to_name(rc));
+    return rc == ESP_OK;
+}
+
+static void geoip_backup_clear_cb(void *ctx)
+{
+    (void)ctx;
+    esp_err_t rc = nvs_erase_key(cache, "geoip_blob_v1");
+    if (rc == ESP_OK) rc = nvs_commit(cache);
+    else if (rc != ESP_ERR_NVS_NOT_FOUND)
+        ESP_LOGW(TAG, "geoip backup clear failed: %s", esp_err_to_name(rc));
+}
+
 static void geoip_swap_cb(const geoip_db_t *next, const char *url, void *ctx)
 {
     (void)ctx;
+    // Persist backup outside lock so proxy workers on rules_lock never stall on flash.
+    bool backed_up = geoip_overlay_backup_persist(next, GEOIP_NVS_BACKUP_MAX,
+                                                  geoip_backup_save_cb, geoip_backup_clear_cb,
+                                                  NULL);
     xSemaphoreTake(lock, portMAX_DELAY);
     geoip_db_t old = geoip_db;
     geoip_db = *next;
+    geoip_recovery = "manual";
     strlcpy(geoip_url, url, sizeof geoip_url);
     geoip_error[0] = 0;
     xSemaphoreGive(lock);
     geoip_free(&old);
-    ESP_LOGI(TAG, "geoip updated source=%s v4=%u v6=%u",
+    ESP_LOGI(TAG, "geoip updated source=%s v4=%u v6=%u backup=%d",
              next->from_file ? "littlefs" : "embedded",
-             (unsigned)next->v4_count, (unsigned)next->v6_count);
+             (unsigned)next->v4_count, (unsigned)next->v6_count, (int)backed_up);
 }
 
-static const char *update_geoip(const char *req_url)
+static const char *update_geoip_ex(const char *req_url, bool keep_url)
 {
     char cur[1025];
     xSemaphoreTake(lock, portMAX_DELAY);
     strlcpy(cur, geoip_url, sizeof cur);
     xSemaphoreGive(lock);
-    const char *err = geoip_update_run(req_url, cur, GEOIP_BLOB_PATH,
-                                       geoip_fetch_cb, geoip_save_url_cb, geoip_swap_cb, NULL);
+    const char *err = geoip_update_run_ex(req_url, cur, keep_url, GEOIP_BLOB_PATH,
+                                          geoip_fetch_cb, geoip_save_url_cb, geoip_swap_cb, NULL);
     if (err) {
         xSemaphoreTake(lock, portMAX_DELAY);
         strlcpy(geoip_error, err, sizeof geoip_error);
@@ -931,7 +977,13 @@ static const char *ops_run_sub(const char *url, bool keep_url, void *ctx)
 static const char *ops_run_geoip(const char *url, void *ctx)
 {
     (void)ctx;
-    return update_geoip(url);
+    return update_geoip_ex(url, false);
+}
+
+static const char *ops_run_geoip_ex(const char *url, bool keep_url, void *ctx)
+{
+    (void)ctx;
+    return update_geoip_ex(url, keep_url);
 }
 
 static void ops_on_dl_done(async_dl_kind_t kind, const char *error, void *ctx)
@@ -1084,6 +1136,7 @@ static esp_err_t build_status_resp(const char *uri, const char *status_text, loc
     cJSON_AddNumberToObject(geo, "v6", geoip_db.v6_count);
     cJSON_AddNumberToObject(geo, "total", (double)geoip_db.v4_count + (double)geoip_db.v6_count);
     cJSON_AddStringToObject(geo, "source", geoip_db.from_file ? "littlefs" : "embedded");
+    cJSON_AddStringToObject(geo, "recovery", geoip_recovery);
     cJSON_AddStringToObject(geo, "url", geoip_url);
     cJSON_AddStringToObject(geo, "error", geoip_error);
     cJSON *saved = cJSON_AddArrayToObject(obj, "saved");
@@ -1514,7 +1567,9 @@ static esp_err_t handle_post_resp(const char *path, const char *type,
         xSemaphoreTake(lock, portMAX_DELAY);
         strlcpy(cur_url, geoip_url, sizeof cur_url);
         xSemaphoreGive(lock);
-        async_start_result_t res = async_ops_start_geoip(&async_ops, text_field(body, "geoip_url"), cur_url);
+        bool keep_url = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "keep_url"));
+        async_start_result_t res = async_ops_start_geoip_ex(&async_ops, text_field(body, "geoip_url"),
+                                                            cur_url, keep_url);
         cJSON_Delete(body);
         if (res.http_status == 202) {
             xSemaphoreTake(lock, portMAX_DELAY);
@@ -2022,6 +2077,46 @@ static bool persist_ap_key(const char *key, void *ctx)
     return rc == ESP_OK;
 }
 
+typedef struct {
+    SemaphoreHandle_t done;
+    esp_err_t rc;
+    geoip_recover_result_t result;
+} geoip_init_job_t;
+
+static void geoip_init_task(void *arg)
+{
+    geoip_init_job_t *job = arg;
+    job->rc = geoip_overlay_recover(GEOIP_BLOB_PATH, geoip_backup_load_cb, NULL,
+                                    &geoip_db, &job->result);
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t boot_recover_geoip(geoip_recover_result_t *result_out)
+{
+    geoip_init_job_t job = {
+        .done = xSemaphoreCreateBinary(),
+        .rc = ESP_FAIL,
+        .result = GEOIP_RECOVER_EMBEDDED_FALLBACK,
+    };
+    if (!job.done) {
+        if (result_out) *result_out = GEOIP_RECOVER_EMBEDDED_FALLBACK;
+        return geoip_load(&geoip_db);
+    }
+    // LittleFS/NVS writes need an internal RAM stack larger than app_main's default 3584 B.
+    if (xTaskCreatePinnedToCore(geoip_init_task, "geoip-init", 8192, &job, 4, NULL, 0) == pdPASS) {
+        xSemaphoreTake(job.done, portMAX_DELAY);
+    } else {
+        ESP_LOGW(TAG, "geoip-init task failed, loading without recovery");
+        job.rc = geoip_load(&geoip_db);
+        job.result = job.rc == ESP_OK && geoip_db.from_file ? GEOIP_RECOVER_EXISTING
+                                                            : GEOIP_RECOVER_EMBEDDED_FALLBACK;
+    }
+    vSemaphoreDelete(job.done);
+    if (result_out) *result_out = job.result;
+    return job.rc;
+}
+
 esp_err_t config_web_start(node_list_t *out_nodes)
 {
     if (!out_nodes) return ESP_ERR_INVALID_ARG;
@@ -2046,6 +2141,7 @@ esp_err_t config_web_start(node_list_t *out_nodes)
         .run_sub = ops_run_sub,
         .run_geoip = ops_run_geoip,
         .on_dl_done = ops_on_dl_done,
+        .run_geoip_ex = ops_run_geoip_ex,
     };
     async_ops_init(&async_ops, &hooks);
     ESP_RETURN_ON_ERROR(nvs_flash_init_partition("nodecache"), TAG, "node cache");
@@ -2054,10 +2150,19 @@ esp_err_t config_web_start(node_list_t *out_nodes)
     load_config();
     const esp_vfs_littlefs_conf_t fs = {.base_path = "/www", .partition_label = "storage"};
     ESP_RETURN_ON_ERROR(esp_vfs_littlefs_register(&fs), TAG, "mount");
-    ESP_RETURN_ON_ERROR(geoip_load(&geoip_db), TAG, "geoip");
-    ESP_LOGI(TAG, "geoip loaded source=%s v4=%u v6=%u",
+    geoip_recover_result_t geoip_rec = GEOIP_RECOVER_EMBEDDED_FALLBACK;
+    ESP_RETURN_ON_ERROR(boot_recover_geoip(&geoip_rec), TAG, "geoip");
+    geoip_recovery = geoip_recover_result_str(geoip_rec);
+    size_t lfs_total = 0, lfs_used = 0;
+    if (esp_littlefs_info("storage", &lfs_total, &lfs_used) != ESP_OK) {
+        lfs_total = 0;
+        lfs_used = 0;
+    }
+    ESP_LOGI(TAG, "geoip loaded source=%s recovery=%s v4=%u v6=%u storage=%u/%u",
              geoip_db.from_file ? "littlefs" : "embedded",
-             (unsigned)geoip_db.v4_count, (unsigned)geoip_db.v6_count);
+             geoip_recovery,
+             (unsigned)geoip_db.v4_count, (unsigned)geoip_db.v6_count,
+             (unsigned)lfs_used, (unsigned)lfs_total);
     ap = esp_netif_create_default_wifi_ap();
     sta = esp_netif_create_default_wifi_sta();
     if (!ap || !sta) return ESP_ERR_NO_MEM;
