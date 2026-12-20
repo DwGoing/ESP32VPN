@@ -22,6 +22,7 @@
 - opportunistic:Edge 退出非预期重启的 reset reason(backlog 唯一未勾行)。
 - 装饰:portal 断词换行、LVGL 打磨、ACCEPTANCE closure checklist。
 
-## 清理记录
-- worker dispatch 全 release(cover 两条);orca workspaces cleanup 见当次会话记录。
-- 已合分支删除;`DwGoing/cover` 随 worktree 清理。
+## 清理记录(2026-12-20 执行完毕)
+- worker dispatch 全 release(cover 两条:ctx_52e3e3f4741e + follow-up ctx_bb55d62d280a stop+release)。
+- `git worktree remove` cover worktree;已合分支删 7 条(baidu-proxy-hang-lan / coldstart-residual-retest / cover / dual-path-rtt-switch / flounder / geoip-overlay-restore / proxy-port-local-portal),仓库只剩 main。
+- 台架 C:\Temp:删 11 个旧 bin(vpn/vpn48/vpnrev/vpnrssi/vpntick×3/vpnroute/b0_diag/b1_wnd128k/b2_snd23k);留 `final_analysis.bin`(板面同码)、`sto.bin`、`big10/big16`、`up1m.bin` 与探针 ps1。
