@@ -57,3 +57,9 @@ probe61:Windows `http.server:8010` serve 16 MiB,`curl -x socks5://192.168.88.1:1
 **判读(修订帽归属)**:lx 腿数据走 USB **两跳**(Win→板 16 MiB + 板→Win 16 MiB)= 每载荷字节 2× USB;2.71 Mbps × 2 = **5.42 Mbps 链路有效吞吐**。对照 vx 单路 4.9 Mbps ≈ 链路有效的 90%,par 聚合 5.9 Mbps ≈ 链路顶 → **USB NCM 链路(12 Mbps 标称 FS、有效 ~5-6 Mbps)是绑定帽**;relay/lwIP 开销已含在链路预算内,Wi-Fi 与节点份额不绑定(vx 已近链路顶)。hx 17.3 Mbps = 有线绕开 USB 的对照,与判读自洽。上传弱项(C 案)同在此链路内 + snd buf 5760,待 C 案样本复核。
 
 **结论**:方案 A 关案——帽 = USB 链路;抬速度需动链路本身(NCM 聚合/USB 拓扑/或接受),relay 与 Wi-Fi/节点非主帽。B2 遥测与 C 上传复评仍开放。
+
+## C 案上传复评结果(2026-12-20)
+
+样本 socks5 代理 5 MiB POST ×5:up1-3 rc28 60 s 零进度、up4-5 rc55 ~50 s 败;http 代理形态同病(ux1 90 s 未传完、aux1 2 s rc56)→ 与协议无关。**knob A/B**:PR#10 按连接扩容 `proxy_upload_credit` 目标 12→48 mss(handshake.h),build rc0、烧板、6 样本全 stall → **上游信用 knob 负效,回退 12 mss**(tests 165/0、bin 1,696,272、复烧 main)。对照:主机有线直传同节点同端点 5 MiB = 4.9-8.7 s(≈5-9 Mbps)、256 KiB = 5.3 s rc0 → 节点上行与 WAN 不弱;256 KiB 经板 rc55 @5.9 s → 板侧发送路径独立弱项坐实。串口 drain 无 upload/relay/credit 日志行 → 卡顿点不在日志可见处。
+
+**结论**:上传弱项 = 板侧 client→upstream 写路径(隧道上行 framing / client pcb 接收邮箱 / bridge_loop 写序候选),非上游信用、非节点、非 WAN;根因未定位,留 backlog 一行。下载 4.9 Mbps 已近 USB 链路顶,与上传不对称 → 不对称点在板内写序而非链路。
