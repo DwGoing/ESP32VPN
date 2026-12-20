@@ -183,3 +183,10 @@ novpn
 ### macOS 系统代理
 
 进入“系统设置 → 网络 → 当前上网服务 → 详细信息 → 代理”。先记录原设置。启用“安全网页代理 (HTTPS)”或“SOCKS 代理”，服务器填 `192.168.88.1`，端口填 `1080`，无需密码。在忽略列表中加入 `localhost, 127.0.0.1, 192.168.88.1, 192.168.88.2` 和板子 STA IP，保存。用遵循系统代理的浏览器访问 [ipify](https://api.ipify.org) 验证。停用时关闭相应选项并恢复原设置。参见 [Apple 代理设置](https://support.apple.com/guide/mac-help/mchlp2591/mac)。终端与系统代理相互独立，板端网页和代理监听持续运行。
+
+## Windows 台架探针约定(2026-12-20 固化)
+
+- 入口:`/tmp/wsh.exp "<cmd>"`(ssh Administrator@10.0.0.141);复杂 PS = `/tmp/probeN.ps1` → `iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'` → `powershell -NoProfile -EncodedCommand $B64`;传文件 = `/tmp/wscp.exp <local> C:/Temp/<name>`。
+- 串口分工:**COM6 = board console 日志**(115200,兼 1200 触发下载模式);**COM3 = esptool 烧录口**;GetPortNames 可能只列 COM1/COM6(COM3 在烧录态出现)——drain 日志用 COM6,别再摸 COM3。
+- 输出纪律:每条结论一行 `LEG=<name> rc=… raw=…`;单次 probe 输出 <2 KB 防 ssh Cut;`ConvertFrom-Json` 后取字段用 `IndexOf`+`Substring`+`[Math]::Min` 守卫;`curl -w`/`-o` 与 `--data-binary=@FILE` 必须数组 splat(`@W`、`'--data-binary' '@C:\Temp\f.bin'`)。
+- 烧录:COM6@1200 触发 → `esptool --chip esp32s3 -p COM3 write_flash 0x20000 C:\Temp\<bin>`;app-only 即可,storage 仅 geoip 变更时。
