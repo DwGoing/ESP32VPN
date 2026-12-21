@@ -39,15 +39,15 @@
 - [x] 探针记 host/STA 双路 RTT,双活时选快者(url-test 味道)→ PR #6 `7afe720`(50 ms 容差);
 - [x] 换路时打断存量连接(interrupt_exist_connections 语义)→ PR #6 `7afe720`(双端 shutdown + `relay close on switch` 日志);
 - [x] 代理口服务自家门户 → PR #7 `96af7f7`(`local_portal.c` 经 httpd_queue_work 直服;浏览器 bypass 仍可留作 LAN 加速);
-- [x] macOS 硬件格复跑(2026-12-21 完成)→ 见 [ACCEPTANCE-MAC-COVERAGE.md](ACCEPTANCE-MAC-COVERAGE.md)(本机 `net.inet.ip.forwarding=1`,boot 字面 IP 探测通过 → `egress_active=host`,已同时补测 `wifi` 出口与全部 9 项验收);
+- [x] macOS 硬件格复跑(2026-12-21 完成, 含多样本测速/4 路并发补遗)→ 见 [ACCEPTANCE-MAC-COVERAGE.md](ACCEPTANCE-MAC-COVERAGE.md)(`HK D07`: `4.415↓ / 3.532↑ / par4=5.688 agg`; 本机 `net.inet.ip.forwarding=1` 无免密 sudo, `forwarding=0` 冷启动回落留主人手动 `sudo sysctl -w net.inet.ip.forwarding=0` 复测);
 - [ ] Linux 硬件格复跑 → 仍 open(**主人自测**);
 - [x] 路由器静态路由变体 → **不计入必要测试**(2026-12-20 主人:路由器不可控、无管理员入口;拓扑②挂起,三拓扑对照表与代价记账仍在上方,日后拿到路由器权限再补实测)。
 - [x] 浏览器退出后 proxy 短时 failed 已复现，见[空预连接收尾归因](PLAN-RESIDUAL-RETEST.md)。
 - [x] [高时延上传与乱序注入复测](PLAN-RESIDUAL-RETEST.md)已对照 65536 B 与 5760 B，并保留全局 5760 B。未复现公网 95% 长缺口。
-- [ ] [Edge 退出后的一次非预期重启](PLAN-RESIDUAL-RETEST.md)未取得 reset reason（过滤后的串口捕获止于复位行之前，panic/watchdog/brownout 不可辨）；4 次 Edge 重复 310/310 online、无再重启。
+- [ ] [Edge 退出后的一次非预期重启](PLAN-RESIDUAL-RETEST.md)未取得 reset reason（历史事件未复现, 不可追溯）；2026-12-21 macOS 已验证可经 `1200 baud → /dev/cu.usbmodem14301` 实抓 ROM `rst:0x15 (USB_UART_CHIP_RESET)` 与 `power_on: true->false`（见 [ACCEPTANCE-MAC-COVERAGE.md](ACCEPTANCE-MAC-COVERAGE.md) 补遗）。
 - [x] USB 链路帽(12 Mbps 标称 FS、有效 ~5-6 Mbps)→ **测量关案**(2026-12-20 item 124 三腿互证:lx 两跳算术 2.71×2=5.42、vx 4.9≈90%、par 5.9 顶墙;relay/Wi-Fi/节点非绑定;hx 17.3 = 有线绕开 USB 对照)
 - [x] socks5 字面量路径 google/chatgpt TLS 经节点 D07(rtts 345ms)挂死 rc97 → **已定位关案**(2026-12-20):`ROUTE_PROXY=0`/`ROUTE_DIRECT=1` 原日志 `action=%d` 误读;板上 203 条域名规则无 GEOIP/MATCH,`socks5://` 本机解析送污染 IP/字面量落 `DIRECT` 撞墙,D07 经 `socks5h://`/`http://` 及 `gproxy=true` 真实 Google IP(`142.251.152.119`)均 302 正常;已改 `action=%s`(`routing_action_name`),不做盲目逐请求换节点重试 → 见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md)
-- [x] 上传方向恒速 ~0.8 Mbps+尾败 → **测量关案,保留基线**(2026-12-20):低 RTT D07 代理上传实达 3.16–4.19 Mbps(旧测 `gproxy=false` 走了高 RTT DIRECT CF);高 RTT 限速源于 `SND_BUF=5760` 锁死 `TCP_SND_QUEUELEN=16`(12×MSS≈17 KB/RTT),`refused_data`(`cr=1`)源于 `WND 524 KB > RECVMBOX 128×1440`;单旋钮 `B1`(`WND=131072`)清零 `cr=1` 但伤 A01 95% 乱序,`B2`(`SND_BUF=23040`)抬 DIRECT 却降 PROXY 且冲 PR #9 冷启动,故保留 `524288/5760/4/128` 为产品帽并留 `cr`/`mss` tick → 见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md)
+- [x] 上传方向恒速 ~0.8 Mbps+尾败 → **测量关案,保留基线**(2026-12-20):低 RTT D07 代理上传实达 3.16–4.19 Mbps(旧测 `gproxy=false` 走了高 RTT DIRECT CF);高 RTT 限速源于 `SND_BUF=5760` 锁死 `TCP_SND_QUEUELEN=16`(12×MSS≈17 KB/RTT),`refused_data`(`cr=1`)源于 `WND 524 KB > RECVMBOX 128×1440`;单旋钮 `B1`(`WND=131072`)清零 `cr=1` 但伤 A01 95% 乱序,`B2`(`SND_BUF=23040`)抬 DIRECT 却降 PROXY 且冲 PR #9 冷启动;2026-12-21 补测候选(a) `usb_pcb_wnd=131072`(仅钳 USB client PCB)亦记 **negative 并回退**(`cr=1` 3/15→0/18 且零下载/并发回归, 但 DIRECT 上传中位 `0.691→0.628` `−9.1%`, 未过 `≥+30%` 门槛) → 保留 `524288/5760/4/128`, 见 [ANALYSIS-NODE-TLS-UPLOAD.md](ANALYSIS-NODE-TLS-UPLOAD.md) 与 [ACCEPTANCE-MAC-COVERAGE.md](ACCEPTANCE-MAC-COVERAGE.md) 补遗
 
 ## 来源
 ProxyHive《System proxy vs TUN mode vs per-app rules》;Clash Verge 指南《System Proxy vs TUN Mode》;clashpark《Clash 的 TUN 模式》(协议栈 system/gvisor/mixed/mips、auto-route/strict-route);metacubex wiki TUN 页(per-platform 实现与权限表);sing-box internals《Outbound Groups: Selector and URLTest》《TUN listener L3》;Clash 组语义文章群(url-test/fallback/load-balance、halving MA、tolerance、no-failback)。

@@ -17,9 +17,9 @@
 - 上传高 RTT DIRECT ≈ 0.6–0.8 Mbps + 5 MiB 尾败 rc55;PROXY 低 RTT med ≈ 3.7 Mbps(ANALYSIS B 节)。
 
 ## future work(不阻塞封板)
-- 上传 DIRECT 路:per-client-PCB WND 帽 或 opt-in fallback/url-test 组(ANALYSIS 候选)。
-- 主人自测:linux 硬件格仍 open(mac 硬件格已于 2026-12-21 补完,见 `docs/ACCEPTANCE-MAC-COVERAGE.md`)。
-- opportunistic:Edge 退出非预期重启的 reset reason(backlog 唯一未勾行)。
+- 上传 DIRECT 路:~~per-client-PCB WND 帽(2026-12-21 实验记 **negative**, 已回退: `usb_pcb_wnd=131072` 虽清零 `cr=1`(3/15→0/18)且零下载/并发回归, 但 DIRECT 1 MiB 上传中位 `0.691→0.628 Mbps` `−9.1%`, 未过 `≥+30%` 门槛, 瓶颈仍在 `TCP_SND_QUEUELEN=16`, 见 `docs/ACCEPTANCE-MAC-COVERAGE.md` 补遗)~~; 若未来再议只剩 opt-in fallback/url-test 组(ANALYSIS 候选)。
+- 主人自测:linux 硬件格仍 open; mac 硬件格与多样本测速/4 路并发已于 2026-12-21 补完(见 `docs/ACCEPTANCE-MAC-COVERAGE.md` 补遗); `forwarding=0` 冷启动回落待主人手动跑 `sudo sysctl -w net.inet.ip.forwarding=0` + 重启板子复测 `boot_egress=wifi`(完后可恢复 `=1`)。
+- opportunistic:macOS 已实测可经 `/dev/cu.usbmodem14301`(1200 baud 触发)捕获 ROM `rst:0x15 (USB_UART_CHIP_RESET)` 与 `power_on: true->false`(闭环抓日志缺口); 历史 Windows Edge 退出那次非预期重启未复现, 无法追溯当时原因。
 - 装饰:portal 断词换行、LVGL 打磨、ACCEPTANCE closure checklist。
 
 ## 封板后增量
