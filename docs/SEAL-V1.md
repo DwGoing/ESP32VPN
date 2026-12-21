@@ -18,7 +18,7 @@
 
 ## future work(不阻塞封板)
 - 上传 DIRECT 路:per-client-PCB WND 帽 或 opt-in fallback/url-test 组(ANALYSIS 候选)。
-- 主人自测:mac/linux 硬件格(板回 mac 时)。
+- 主人自测:linux 硬件格仍 open(mac 硬件格已于 2026-12-21 补完,见 `docs/ACCEPTANCE-MAC-COVERAGE.md`)。
 - opportunistic:Edge 退出非预期重启的 reset reason(backlog 唯一未勾行)。
 - 装饰:portal 断词换行、LVGL 打磨、ACCEPTANCE closure checklist。
 

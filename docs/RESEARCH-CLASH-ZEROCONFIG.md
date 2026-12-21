@@ -39,7 +39,8 @@
 - [x] 探针记 host/STA 双路 RTT,双活时选快者(url-test 味道)→ PR #6 `7afe720`(50 ms 容差);
 - [x] 换路时打断存量连接(interrupt_exist_connections 语义)→ PR #6 `7afe720`(双端 shutdown + `relay close on switch` 日志);
 - [x] 代理口服务自家门户 → PR #7 `96af7f7`(`local_portal.c` 经 httpd_queue_work 直服;浏览器 bypass 仍可留作 LAN 加速);
-- [x] macOS / Linux 硬件格复跑 → **主人自测**(mac 预期:boot 字面 IP 探测败于 mac 默认不转发 → 判 wifi,记录实际行为即可,不算回归);
+- [x] macOS 硬件格复跑(2026-12-21 完成)→ 见 [ACCEPTANCE-MAC-COVERAGE.md](ACCEPTANCE-MAC-COVERAGE.md)(本机 `net.inet.ip.forwarding=1`,boot 字面 IP 探测通过 → `egress_active=host`,已同时补测 `wifi` 出口与全部 9 项验收);
+- [ ] Linux 硬件格复跑 → 仍 open(**主人自测**);
 - [x] 路由器静态路由变体 → **不计入必要测试**(2026-12-20 主人:路由器不可控、无管理员入口;拓扑②挂起,三拓扑对照表与代价记账仍在上方,日后拿到路由器权限再补实测)。
 - [x] 浏览器退出后 proxy 短时 failed 已复现，见[空预连接收尾归因](PLAN-RESIDUAL-RETEST.md)。
 - [x] [高时延上传与乱序注入复测](PLAN-RESIDUAL-RETEST.md)已对照 65536 B 与 5760 B，并保留全局 5760 B。未复现公网 95% 长缺口。
